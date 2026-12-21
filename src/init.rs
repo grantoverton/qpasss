@@ -27,6 +27,18 @@ pub fn template_rust() -> &'static str {
     r#"schema = "qpass.config.v1"
 audit_type = "software"
 
+# Set `[iteration].lead` (or pass `--lead` / `QPASS_LEAD_FOR_ITERATION`) to tie runs to an owner.
+# Optional advisory hook (uncomment when cargo-deny is installed):
+# [[metrics]]
+# id = "cargo_deny_ok"
+# axis = "security"
+# direction = "higher"
+# tier = 1
+# optional = true
+# kind = "command"
+# command = ["cargo", "deny", "check"]
+# parse = "exit_ok"
+
 [passes]
 daily_tiers = [0, 1]
 full_tiers = [0, 1, 2]
@@ -54,8 +66,57 @@ axis = "anti_fragility"
 direction = "lower"
 tier = 0
 counted = true
+enabler = true
 kind = "native"
 native = "panic_count"
+
+[[metrics]]
+id = "crate_cycle_members"
+axis = "anti_fragility"
+direction = "lower"
+tier = 0
+counted = true
+enabler = true
+kind = "native"
+native = "crate_cycle_members"
+
+[[metrics]]
+id = "module_cycle_members"
+axis = "anti_fragility"
+direction = "lower"
+tier = 0
+counted = true
+enabler = true
+kind = "native"
+native = "module_cycle_members"
+
+[[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "unsafe_count"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "unsafe_count"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
 
 [[metrics]]
 id = "fmt_ok"
@@ -96,6 +157,17 @@ pub fn template_python() -> &'static str {
     r#"schema = "qpass.config.v1"
 audit_type = "software"
 
+# Optional advisory hooks (uncomment when installed):
+# [[metrics]]
+# id = "pip_audit_ok"
+# axis = "security"
+# direction = "higher"
+# tier = 1
+# optional = true
+# kind = "command"
+# command = ["pip-audit"]
+# parse = "exit_ok"
+
 [passes]
 daily_tiers = [0, 1]
 full_tiers = [0, 1, 2]
@@ -112,6 +184,25 @@ tier = 0
 counted = true
 kind = "native"
 native = "source_bytes"
+
+[[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
 
 [[metrics]]
 id = "test_ok"
@@ -139,6 +230,17 @@ pub fn template_node() -> &'static str {
     r#"schema = "qpass.config.v1"
 audit_type = "software"
 
+# Optional advisory hook (uncomment when npm registry access is enabled):
+# [[metrics]]
+# id = "npm_audit_ok"
+# axis = "security"
+# direction = "higher"
+# tier = 1
+# optional = true
+# kind = "command"
+# command = ["npm", "audit", "--omit=dev"]
+# parse = "exit_ok"
+
 [passes]
 daily_tiers = [0, 1]
 full_tiers = [0, 1, 2]
@@ -155,6 +257,25 @@ tier = 0
 counted = true
 kind = "native"
 native = "source_bytes"
+
+[[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
 
 [[metrics]]
 id = "test_ok"
@@ -182,6 +303,17 @@ pub fn template_go() -> &'static str {
     r#"schema = "qpass.config.v1"
 audit_type = "software"
 
+# Optional advisory hook (uncomment when govulncheck is installed):
+# [[metrics]]
+# id = "govulncheck_ok"
+# axis = "security"
+# direction = "higher"
+# tier = 1
+# optional = true
+# kind = "command"
+# command = ["govulncheck", "./..."]
+# parse = "exit_ok"
+
 [passes]
 daily_tiers = [0, 1]
 full_tiers = [0, 1, 2]
@@ -198,6 +330,25 @@ tier = 0
 counted = true
 kind = "native"
 native = "source_bytes"
+
+[[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
 
 [[metrics]]
 id = "vet_ok"
@@ -255,6 +406,25 @@ kind = "native"
 native = "source_bytes"
 
 [[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
+
+[[metrics]]
 id = "test_ok"
 axis = "quality"
 direction = "higher"
@@ -294,6 +464,25 @@ kind = "native"
 native = "source_bytes"
 
 [[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
+
+[[metrics]]
 id = "commands_ok"
 axis = "quality"
 direction = "higher"
@@ -325,6 +514,25 @@ tier = 0
 counted = true
 kind = "native"
 native = "source_bytes"
+
+[[metrics]]
+id = "secret_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "secret_hits"
+
+[[metrics]]
+id = "gate_bypass_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "gate_bypass_hits"
 
 [[metrics]]
 id = "commands_ok"

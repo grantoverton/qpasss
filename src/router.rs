@@ -183,6 +183,13 @@ pub fn facts_from_text(files: &[String], lines: u64, patch: &str, cfg: &RoutingC
         if body.contains("features") {
             flags.insert("feature".into(), true);
         }
+        if body.contains("security_check")
+            || body.contains("hard_floor")
+            || body.contains("secret_hits")
+            || body.contains("unsafe_count")
+        {
+            flags.insert("hard_floor_metric".into(), true);
+        }
     }
     if files.len() as u64 > cfg.max_files || lines > cfg.max_lines {
         flags.insert("over_size".into(), true);

@@ -9,6 +9,7 @@ pub const SCHEMA_METRICS: &str = "qpass.metrics.v1";
 pub const SCHEMA_STATE: &str = "qpass.state.v1";
 pub const SCHEMA_CLI: &str = "qpass.cli.v1";
 pub const SCHEMA_CONFIG: &str = "qpass.config.v1";
+pub const SCHEMA_CONFIG_V2: &str = "qpass.config.v2";
 pub const SCHEMA_PROPOSAL: &str = "qpass.proposal.v1";
 pub const SCHEMA_THRESHOLD: &str = "qpass.thresholds.v1";
 
@@ -94,6 +95,12 @@ pub struct MetricValue {
     pub counted: bool,
     pub quality_check: bool,
     #[serde(default)]
+    pub security_check: bool,
+    #[serde(default)]
+    pub hard_floor: bool,
+    #[serde(default)]
+    pub enabler: bool,
+    #[serde(default)]
     pub shadow: bool,
     pub v: Option<f64>,
     pub band: f64,
@@ -127,6 +134,12 @@ pub struct MetricsRow {
     pub values: Vec<MetricValue>,
     /// `pass`, `fail`, or `unmeasured`.
     pub quality: String,
+    /// `pass`, `fail`, or `unmeasured` (optional for `qpass.metrics.v1` compatibility).
+    #[serde(default)]
+    pub security: Option<String>,
+    /// Optional explicit owner (`LEAD_FOR_ITERATION`) tied to this run.
+    #[serde(default)]
+    pub lead: Option<String>,
     pub audit: AuditCost,
 }
 
@@ -155,6 +168,9 @@ pub struct Finding {
     pub held: u32,
     #[serde(default)]
     pub waiver: Option<String>,
+    /// Optional expiry date (`YYYY-MM-DD`) so temporary waivers expire loudly.
+    #[serde(default)]
+    pub waiver_expires: Option<String>,
     #[serde(default)]
     pub shadow: bool,
 }
@@ -185,6 +201,10 @@ pub struct State {
     pub takeover: Vec<String>,
     #[serde(default)]
     pub noop: bool,
+    #[serde(default)]
+    pub lead: Option<String>,
+    #[serde(default)]
+    pub hypothesis: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,6 +232,11 @@ pub fn parse_metrics(line: &str) -> Result<MetricsRow> {
     require_schema(&row.schema, SCHEMA_METRICS)?;
     if !matches!(row.quality.as_str(), "pass" | "fail" | "unmeasured") {
         return Err(msg(format!("metrics quality {}", row.quality)));
+    }
+    if let Some(sec) = &row.security {
+        if !matches!(sec.as_str(), "pass" | "fail" | "unmeasured") {
+            return Err(msg(format!("metrics security {sec}")));
+        }
     }
     for value in &row.values {
         if !matches!(value.direction.as_str(), "higher" | "lower") {
@@ -326,6 +351,7 @@ mod tests {
             fix: None,
             held: 0,
             waiver: None,
+            waiver_expires: None,
             shadow: false,
         }
     }
@@ -350,6 +376,9 @@ mod tests {
                 direction: "lower".into(),
                 counted: true,
                 quality_check: false,
+                security_check: false,
+                hard_floor: false,
+                enabler: false,
                 shadow: false,
                 v: Some(10.0),
                 band: 0.0,
@@ -360,6 +389,8 @@ mod tests {
                 tolerance: 0.0,
             }],
             quality: "pass".into(),
+            security: Some("pass".into()),
+            lead: Some("lead-1".into()),
             audit: AuditCost {
                 wall_s: 0.1,
                 tokens: None,
@@ -390,6 +421,8 @@ mod tests {
             machine: machine(),
             takeover: Vec::new(),
             noop: false,
+            lead: Some("lead-1".into()),
+            hypothesis: Some("shrink hot path".into()),
         };
         let text = serde_json::to_string(&state).expect("ser");
         assert_eq!(parse_state(&text).expect("de"), state);

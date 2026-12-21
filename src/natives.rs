@@ -3,12 +3,23 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::config::scope_dirs;
+use crate::router::glob_match;
 use crate::scope::{file_count, source_bytes};
 use crate::util::{io_err, is_nested_work_tree, Result};
+
+/// Extra allow/ignore rules passed into native security scanners.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanOpts<'a> {
+    pub ignore: &'a [String],
+    pub unsafe_allow: &'a [String],
+    pub secret_ignore: &'a [String],
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Site {
@@ -32,6 +43,9 @@ pub const NATIVES: &[&str] = &[
     "file_count",
     "panic_count",
     "todo",
+    "secret_hits",
+    "unsafe_count",
+    "gate_bypass_hits",
     "crate_edges",
     "crate_fan_in_max",
     "crate_fan_out_max",
@@ -61,9 +75,34 @@ pub const REMOVED: &[(&str, &str)] = &[
 ];
 
 /// Scans a `[[checks]]` entry may name; each site becomes a finding.
-pub const SCANS: &[&str] = &["panic_count", "todo"];
+pub const SCANS: &[&str] = &[
+    "panic_count",
+    "todo",
+    "secret_hits",
+    "unsafe_count",
+    "gate_bypass_hits",
+];
 
 pub fn measure(root: &Path, native: &str, scope: &str, ignore: &[String]) -> Result<NativeOut> {
+    measure_with_opts(
+        root,
+        native,
+        scope,
+        &ScanOpts {
+            ignore,
+            unsafe_allow: &[],
+            secret_ignore: &[],
+        },
+    )
+}
+
+pub fn measure_with_opts(
+    root: &Path,
+    native: &str,
+    scope: &str,
+    opts: &ScanOpts<'_>,
+) -> Result<NativeOut> {
+    let ignore = opts.ignore;
     let dirs = scope_dirs(scope);
     // A scope path that is gone (a renamed or deleted crate) would otherwise
     // read as a scope that shrank to nothing: a size or panic "improvement".
@@ -82,7 +121,7 @@ pub fn measure(root: &Path, native: &str, scope: &str, ignore: &[String]) -> Res
         "source_bytes" => Ok(value(source_bytes(root, &dirs, ignore)? as f64)),
         "file_count" => Ok(value(file_count(root, &dirs, ignore)? as f64)),
         "panic_count" => {
-            let sites = scan_files(root, &dirs, ignore, ScanKind::Panic)?;
+            let sites = scan_files(root, &dirs, opts, ScanKind::Panic)?;
             Ok(NativeOut {
                 value: Some(sites.len() as f64),
                 spread: 0.0,
@@ -91,7 +130,34 @@ pub fn measure(root: &Path, native: &str, scope: &str, ignore: &[String]) -> Res
             })
         }
         "todo" => {
-            let sites = scan_files(root, &dirs, ignore, ScanKind::Todo)?;
+            let sites = scan_files(root, &dirs, opts, ScanKind::Todo)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "secret_hits" => {
+            let sites = scan_files(root, &dirs, opts, ScanKind::Secret)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "unsafe_count" => {
+            let sites = scan_files(root, &dirs, opts, ScanKind::Unsafe)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "gate_bypass_hits" => {
+            let sites = scan_files(root, &dirs, opts, ScanKind::GateBypass)?;
             Ok(NativeOut {
                 value: Some(sites.len() as f64),
                 spread: 0.0,
@@ -463,14 +529,18 @@ fn leading_ident(text: &str) -> Option<String> {
 enum ScanKind {
     Panic,
     Todo,
+    Secret,
+    Unsafe,
+    GateBypass,
 }
 
 fn scan_files(
     root: &Path,
     dirs: &[String],
-    ignore: &[String],
+    opts: &ScanOpts<'_>,
     kind: ScanKind,
 ) -> Result<Vec<Site>> {
+    let ignore = opts.ignore;
     let mut files = Vec::new();
     for dir in dirs {
         let abs = if dir == "." {
@@ -489,24 +559,55 @@ fn scan_files(
     files.dedup();
     let mut sites = Vec::new();
     for path in files {
-        let rust_file = path.extension().and_then(|ext| ext.to_str()) == Some("rs");
-        if !rust_file && !matches!(kind, ScanKind::Todo) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        if matches!(kind, ScanKind::Panic) && is_panic_excluded(&rel) {
+        let rust_file = path.extension().and_then(|ext| ext.to_str()) == Some("rs");
+        match kind {
+            ScanKind::Panic => {
+                if !rust_file || is_panic_excluded(&rel) {
+                    continue;
+                }
+            }
+            ScanKind::Unsafe => {
+                if !rust_file
+                    || is_test_file(&rel)
+                    || opts.unsafe_allow.iter().any(|pat| glob_match(pat, &rel))
+                {
+                    continue;
+                }
+            }
+            ScanKind::Secret => {
+                if is_secret_excluded(&rel)
+                    || opts.secret_ignore.iter().any(|pat| glob_match(pat, &rel))
+                {
+                    continue;
+                }
+            }
+            ScanKind::GateBypass => {
+                if !is_ci_or_script_file(&rel) {
+                    continue;
+                }
+            }
+            ScanKind::Todo => {}
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if matches!(kind, ScanKind::Secret) && is_binary_bytes(&bytes) {
             continue;
         }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
         let found = match kind {
             ScanKind::Panic => scan_rust_source(&text),
             ScanKind::Todo => scan_todos(&text),
+            ScanKind::Secret => scan_secrets(&text),
+            ScanKind::Unsafe => scan_unsafe_rust(&text),
+            ScanKind::GateBypass => scan_gate_bypasses(&text),
         };
         for (line, site_kind, snippet) in found {
             sites.push(Site {
@@ -1048,6 +1149,256 @@ fn scan_todos(src: &str) -> Vec<(u32, String, String)> {
         .collect()
 }
 
+fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let check = bytes.len().min(4096);
+    bytes[..check].contains(&0)
+}
+
+fn is_secret_excluded(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        file,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "go.sum"
+            | "composer.lock"
+    ) || lower.ends_with(".lock")
+    {
+        return true;
+    }
+    const BIN_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".ico", ".svg", ".woff", ".woff2",
+        ".ttf", ".otf", ".zip", ".tar", ".gz", ".wasm", ".bin", ".icns", ".mp4", ".mov", ".wav",
+        ".mp3",
+    ];
+    BIN_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_ci_or_script_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    if file == "makefile" || lower.ends_with(".mk") {
+        return true;
+    }
+    let in_ci_dir = lower.starts_with(".github/workflows/")
+        || lower.starts_with("ci/")
+        || lower.starts_with("scripts/")
+        || lower.contains("/.github/workflows/")
+        || lower.contains("/ci/")
+        || lower.contains("/scripts/");
+    if !in_ci_dir {
+        return false;
+    }
+    [".yml", ".yaml", ".sh", ".bash", ".py", ".toml"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn secret_patterns() -> &'static [(&'static str, Regex)] {
+    static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let specs = [
+            ("anthropic_key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
+            (
+                "openai_key",
+                r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b",
+            ),
+            ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
+            ("github_token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+            ("github_pat", r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+            ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+            ("huggingface_token", r"\bhf_[A-Za-z0-9]{30,}\b"),
+            (
+                "pem_private_key",
+                r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
+            ),
+            (
+                "tailscale_hostname",
+                r"\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.[a-z0-9-]+\.ts\.net\b",
+            ),
+        ];
+        specs
+            .into_iter()
+            .filter_map(|(name, pat)| Regex::new(pat).ok().map(|re| (name, re)))
+            .collect()
+    })
+}
+
+fn is_placeholder_match(matched: &str) -> bool {
+    let body = matched.rsplit(['-', '_']).next().unwrap_or(matched);
+    if body.len() >= 12 {
+        let mut chars = body.chars();
+        if let Some(first) = chars.next() {
+            if matches!(first, 'x' | 'X' | '0' | '*') && chars.all(|c| c == first) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scans UTF-8 source text for common leaked API keys, private key headers, and
+/// private `.ts.net` hostnames. Always redacts matched secrets in returned snippets.
+pub fn scan_secrets(src: &str) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
+        for (name, re) in secret_patterns() {
+            for m in re.find_iter(line) {
+                if claimed.iter().any(|(s, e)| m.start() < *e && *s < m.end()) {
+                    continue;
+                }
+                if *name != "pem_private_key" && is_placeholder_match(m.as_str()) {
+                    continue;
+                }
+                claimed.push((m.start(), m.end()));
+                out.push((line_no, (*name).to_string(), format!("<redacted:{name}>")));
+            }
+        }
+    }
+    out
+}
+
+fn unsafe_patterns() -> &'static [(&'static str, Regex)] {
+    static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let specs = [
+            ("unsafe_block", r"\bunsafe\s*\{"),
+            ("unsafe_fn", r"\bunsafe\s+fn\b"),
+            ("unsafe_impl", r"\bunsafe\s+impl\b"),
+            ("unsafe_trait", r"\bunsafe\s+trait\b"),
+            ("unsafe_extern", r"\bunsafe\s+extern\b"),
+        ];
+        specs
+            .into_iter()
+            .filter_map(|(name, pat)| Regex::new(pat).ok().map(|re| (name, re)))
+            .collect()
+    })
+}
+
+/// Counts `unsafe` blocks/items and `allow(unsafe_code)` attributes in non-test
+/// Rust source using the balanced `#[cfg(test)]`-stripping lexer.
+pub fn scan_unsafe_rust(src: &str) -> Vec<(u32, String, String)> {
+    let raw: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    for (line_no, code) in code_lines(src) {
+        for (name, re) in unsafe_patterns() {
+            if re.is_match(&code) {
+                let line = raw
+                    .get(
+                        usize::try_from(line_no)
+                            .unwrap_or(usize::MAX)
+                            .saturating_sub(1),
+                    )
+                    .copied()
+                    .unwrap_or("");
+                let snippet = line.trim().chars().take(160).collect::<String>();
+                out.push((line_no, (*name).to_string(), snippet));
+            }
+        }
+    }
+    // `code_lines` consumes `#[...]` attributes, so check `allow(unsafe_code)` directly
+    // on non-comment attribute lines outside `#[cfg(test)]` blocks.
+    let mut in_block_comment = false;
+    let mut pending_cfg_test = false;
+    let mut test_brace_depth: usize = 0;
+    for (idx, line) in raw.iter().enumerate() {
+        let trimmed = line.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            in_block_comment = true;
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if test_brace_depth > 0 {
+            test_brace_depth += trimmed.matches('{').count();
+            test_brace_depth = test_brace_depth.saturating_sub(trimmed.matches('}').count());
+            continue;
+        }
+        if trimmed.starts_with("#[") && trimmed.contains("cfg") && trimmed.contains("test") {
+            pending_cfg_test = true;
+            continue;
+        }
+        if pending_cfg_test {
+            if trimmed.ends_with(';') {
+                pending_cfg_test = false;
+                continue;
+            }
+            let opens = trimmed.matches('{').count();
+            let closes = trimmed.matches('}').count();
+            if opens > 0 {
+                pending_cfg_test = false;
+                test_brace_depth = opens.saturating_sub(closes);
+                continue;
+            }
+        }
+        let code_part = trimmed.split("//").next().unwrap_or("");
+        if (code_part.starts_with("#[") || code_part.starts_with("#!["))
+            && code_part.contains("allow")
+            && code_part.contains("unsafe_code")
+        {
+            let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            out.push((
+                line_no,
+                "allow_unsafe_code".to_string(),
+                trimmed.chars().take(160).collect(),
+            ));
+        }
+    }
+    out.sort_by_key(|(line, _, _)| *line);
+    out
+}
+
+fn gate_bypass_patterns() -> &'static [(&'static str, Regex)] {
+    static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let specs = [
+            ("or_true", r"\|\|\s*true\b"),
+            ("no_verify", r"--no-verify\b"),
+            ("continue_on_error", r"continue-on-error\s*:\s*true\b"),
+        ];
+        specs
+            .into_iter()
+            .filter_map(|(name, pat)| Regex::new(pat).ok().map(|re| (name, re)))
+            .collect()
+    })
+}
+
+/// Scans CI workflow and check script files for gate-bypass patterns.
+pub fn scan_gate_bypasses(src: &str) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    for (idx, raw) in src.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        for (name, re) in gate_bypass_patterns() {
+            if re.is_match(trimmed) {
+                out.push((
+                    line_no,
+                    (*name).to_string(),
+                    trimmed.chars().take(160).collect(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{measure, scan_rust_source};
@@ -1416,5 +1767,71 @@ fn prod_only(v: Option<u8>) -> u8 {
         .expect("rs");
         let out = measure(root, "todo", ".", &[]).expect("todo");
         assert_eq!(out.value, Some(3.0), "{out:?}");
+    }
+
+    #[test]
+    fn secret_unsafe_and_gate_bypass_scans_work_and_redact_secrets() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::create_dir_all(root.join("crates/sandbox/src")).expect("sandbox");
+        fs::create_dir_all(root.join(".github/workflows")).expect("wf");
+
+        let fake_ant = format!("sk-ant-{}", "A1b2C3d4".repeat(4));
+        let fake_host = format!("{}.{}.ts.net", "mybox", "exampletailnet");
+        let placeholder = format!("sk-ant-{}", "x".repeat(24));
+        fs::write(
+            root.join("src/cfg.txt"),
+            format!("token = \"{fake_ant}\"\nhost = \"{fake_host}\"\ndummy = \"{placeholder}\"\n"),
+        )
+        .expect("cfg");
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[allow(unsafe_code)]\npub fn f() -> u8 { unsafe { 1 } }\n\
+             #[cfg(test)]\nmod tests { fn t() { unsafe { let _ = 2; } } }\n",
+        )
+        .expect("lib");
+        fs::write(
+            root.join("crates/sandbox/src/lib.rs"),
+            "pub fn ok() { unsafe { let _ = 1; } }\n",
+        )
+        .expect("sandbox lib");
+        fs::write(
+            root.join(".github/workflows/ci.yml"),
+            "# comment || true\nrun: cargo test || true\ncontinue-on-error: true\n",
+        )
+        .expect("ci");
+
+        let sec = super::measure_with_opts(root, "secret_hits", ".", &super::ScanOpts::default())
+            .expect("secret");
+        assert_eq!(sec.value, Some(2.0), "{sec:?}");
+        for site in &sec.sites {
+            assert!(!site.snippet.contains(&fake_ant), "snippet leaked secret!");
+            assert!(!site.snippet.contains(&fake_host), "snippet leaked host!");
+            assert!(site.snippet.contains("<redacted:"));
+        }
+
+        let un_all =
+            super::measure_with_opts(root, "unsafe_count", ".", &super::ScanOpts::default())
+                .expect("unsafe all");
+        assert_eq!(un_all.value, Some(3.0), "{un_all:?}");
+
+        let allow = vec!["crates/sandbox/**".to_string()];
+        let un_allow = super::measure_with_opts(
+            root,
+            "unsafe_count",
+            ".",
+            &super::ScanOpts {
+                unsafe_allow: &allow,
+                ..super::ScanOpts::default()
+            },
+        )
+        .expect("unsafe allow");
+        assert_eq!(un_allow.value, Some(2.0), "{un_allow:?}");
+
+        let bypass =
+            super::measure_with_opts(root, "gate_bypass_hits", ".", &super::ScanOpts::default())
+                .expect("bypass");
+        assert_eq!(bypass.value, Some(2.0), "{bypass:?}");
     }
 }

@@ -16,7 +16,7 @@ use crate::util::Error;
 #[command(
     name = "qpass",
     version,
-    about = "QPASS audit: quality, performance, anti-fragility, speed, and size"
+    about = "QPASSS audit: quality, performance, anti-fragility, speed, size, and non-tradable security"
 )]
 struct Cli {
     /// Print a versioned JSON object on stdout.
@@ -84,6 +84,12 @@ struct RunArgs {
     /// Token count supplied by the caller, recorded on the audit cost row.
     #[arg(long)]
     tokens: Option<u64>,
+    /// Explicit owner (`LEAD_FOR_ITERATION`). Defaults to `QPASS_LEAD_FOR_ITERATION` or `[iteration].lead`.
+    #[arg(long)]
+    lead: Option<String>,
+    /// Short hypothesis tied to this run. Defaults to `[iteration].hypothesis`.
+    #[arg(long)]
+    hypothesis: Option<String>,
 }
 
 #[derive(Parser)]
@@ -107,6 +113,9 @@ struct GateArgs {
     /// and nothing has to improve, but quality and every other metric still gate.
     #[arg(long, default_value = "audit", value_parser = ["audit", "build"])]
     mode: String,
+    /// Optional explicit owner (`LEAD_FOR_ITERATION`) attached to the gate report.
+    #[arg(long)]
+    lead: Option<String>,
 }
 
 #[derive(Parser)]
@@ -205,7 +214,7 @@ enum Outcome {
     Value(serde_json::Value),
     /// A run that stopped before it closed (out of budget): its data, and exit 1.
     Unfinished(serde_json::Value),
-    Gate(engine::GateReport),
+    Gate(Box<engine::GateReport>),
     /// Input refused before anything was written: its reason, and exit 2.
     Refused(String),
 }
@@ -228,6 +237,12 @@ fn dispatch(cli: &Cli, root: &std::path::Path) -> Result<Outcome, Error> {
                 budget_sec: args.budget_sec,
                 tokens: args.tokens,
                 offline: cli.offline,
+                lead: args.lead.clone().or_else(|| {
+                    std::env::var("QPASS_LEAD_FOR_ITERATION")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                }),
+                hypothesis: args.hypothesis.clone(),
             })?;
             let finished = report.finished;
             let value = serde_json::to_value(report).map_err(|err| Error::Msg(err.to_string()))?;
@@ -255,9 +270,15 @@ fn dispatch(cli: &Cli, root: &std::path::Path) -> Result<Outcome, Error> {
                 serde_json::to_value(report).map_err(|err| Error::Msg(err.to_string()))?,
             ))
         }
-        Command::Gate(args) => Ok(Outcome::Gate(engine::gate_at(
-            root, &args.base, &args.head, &args.mode,
-        )?)),
+        Command::Gate(args) => {
+            let env_lead = std::env::var("QPASS_LEAD_FOR_ITERATION")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let lead = args.lead.as_deref().or(env_lead.as_deref());
+            Ok(Outcome::Gate(Box::new(engine::gate_at_with_lead(
+                root, &args.base, &args.head, &args.mode, lead,
+            )?)))
+        }
         Command::Log(args) => match &args.action {
             LogAction::Append { kind } => {
                 let mut line = String::new();
@@ -301,7 +322,10 @@ fn dispatch(cli: &Cli, root: &std::path::Path) -> Result<Outcome, Error> {
                 serde_json::to_value(report).map_err(|err| Error::Msg(err.to_string()))?,
             ))
         }
-        Command::Replay(args) => Ok(Outcome::Gate(engine::replay_at(root, &args.candidate)?)),
+        Command::Replay(args) => Ok(Outcome::Gate(Box::new(engine::replay_at(
+            root,
+            &args.candidate,
+        )?))),
         Command::Complain(args) => match complain::complain(
             root,
             &args.sentence,
@@ -392,13 +416,17 @@ fn format_human(command: &str, value: &serde_json::Value) -> String {
         }
         "run" => {
             out.push_str(&format!(
-                "run {} | finished={} noop={} quality={} budget_exceeded={}\n",
+                "run {} | finished={} noop={} quality={} security={} budget_exceeded={}\n",
                 value["run_id"].as_str().unwrap_or("-"),
                 value["finished"].as_bool().unwrap_or(false),
                 value["noop"].as_bool().unwrap_or(false),
                 value["quality"].as_str().unwrap_or("-"),
+                value["security"].as_str().unwrap_or("-"),
                 value["budget_exceeded"].as_bool().unwrap_or(false),
             ));
+            if let Some(lead) = value["lead"].as_str().filter(|s| !s.is_empty()) {
+                out.push_str(&format!("lead: {lead}\n"));
+            }
             if let Some(notes) = value["notes"].as_array() {
                 for note in notes {
                     if let Some(text) = note.as_str() {
@@ -432,12 +460,23 @@ fn format_human(command: &str, value: &serde_json::Value) -> String {
         }
         "gate" | "replay" => {
             out.push_str(&format!(
-                "verdict: {} (mode: {}, base: {}, head: {})\n",
+                "verdict: {} (mode: {}, security: {}, base: {}, head: {})\n",
                 value["verdict"].as_str().unwrap_or("-"),
                 value["mode"].as_str().unwrap_or("-"),
+                value["security"].as_str().unwrap_or("-"),
                 value["base"].as_str().unwrap_or("-"),
                 value["head"].as_str().unwrap_or("-"),
             ));
+            if let Some(lead) = value["lead"].as_str().filter(|s| !s.is_empty()) {
+                out.push_str(&format!("lead: {lead}\n"));
+            }
+            if let Some(credits) = value["pareto"]["cleanliness_credits"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+            {
+                let names: Vec<&str> = credits.iter().filter_map(|v| v.as_str()).collect();
+                out.push_str(&format!("cleanliness credits: {}\n", names.join(", ")));
+            }
             if let Some(improved) = value["improved"].as_array().filter(|a| !a.is_empty()) {
                 let axes: Vec<&str> = improved.iter().filter_map(|v| v.as_str()).collect();
                 out.push_str(&format!("improved: {}\n", axes.join(", ")));

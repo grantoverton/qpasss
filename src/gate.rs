@@ -1,7 +1,10 @@
-//! The Pareto gate. A change passes when quality checks pass, one axis improves
-//! beyond its noise band, and no axis regresses beyond its band.
+//! The Pareto gate. A change passes when security hard floors hold (`band = 0`),
+//! quality checks pass, one axis improves beyond its noise band (including
+//! Cleanliness/Enabler Credit in audit mode), and no axis regresses beyond its band.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Movement {
@@ -15,6 +18,34 @@ pub enum Quality {
     Pass,
     Fail,
     Unmeasured,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecurityStatus {
+    Pass,
+    Fail,
+    Unmeasured,
+}
+
+impl SecurityStatus {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Unmeasured => "unmeasured",
+        }
+    }
+}
+
+/// Structured Fair Noise-Banded Multi-Axis Pareto summary returned with a verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct ParetoSummary {
+    pub improved_axes: Vec<String>,
+    pub held_axes: Vec<String>,
+    pub within_band_axes: Vec<String>,
+    pub cleanliness_credits: Vec<String>,
+    pub security: String,
+    pub hard_floor_failures: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +79,9 @@ pub struct Compared {
     pub axis: String,
     pub higher: bool,
     pub quality_check: bool,
+    pub security_check: bool,
+    pub hard_floor: bool,
+    pub enabler: bool,
     pub shadow: bool,
     pub base: Option<f64>,
     pub head: Option<f64>,
@@ -129,20 +163,37 @@ fn quality_value_passes(higher: bool, value: f64) -> bool {
 }
 
 pub fn judge(input: &GateInput) -> Verdict {
-    judge_in(input, &GateMode::Audit)
+    judge_detailed(input, &GateMode::Audit).0
 }
 
+#[cfg(test)]
 pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
+    judge_detailed(input, mode).0
+}
+
+/// Evaluates security hard floors (`band = 0`, non-tradable) before quality and
+/// multi-axis Pareto comparisons, returning both the verdict and structured summary.
+pub fn judge_detailed(input: &GateInput, mode: &GateMode) -> (Verdict, ParetoSummary) {
     if !input.same_machine {
-        return Verdict::CannotJudge {
-            reasons: vec!["different machines".to_string()],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec!["different machines".to_string()],
+            },
+            ParetoSummary {
+                security: SecurityStatus::Unmeasured.name().to_string(),
+                ..ParetoSummary::default()
+            },
+        );
     }
 
+    let mut security = SecurityStatus::Pass;
+    let mut hard_floor_failures: Vec<String> = Vec::new();
     let mut quality = Quality::Pass;
     let mut saw_quality = false;
     let mut clean_improved: BTreeSet<String> = BTreeSet::new();
     let mut clean_regressed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut within_band_axes: BTreeSet<String> = BTreeSet::new();
+    let mut cleanliness_credits: Vec<String> = Vec::new();
     let mut noisy_improved = false;
     let mut noisy_regressed = false;
     let mut axis_measured: BTreeSet<String> = BTreeSet::new();
@@ -150,12 +201,60 @@ pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
     let mut lost: Vec<String> = Vec::new();
 
     for metric in &input.metrics {
-        if metric.shadow || !mode.gates(&metric.id) {
+        let is_floor = metric.hard_floor || metric.security_check;
+        if metric.shadow && !is_floor {
+            continue;
+        }
+        // Hard-floor / security metrics can never be deferred by `--mode build`.
+        if !is_floor && !mode.gates(&metric.id) {
+            continue;
+        }
+        if metric.shadow {
             continue;
         }
         axis_seen.insert(metric.axis.clone());
         let base_ok = measured(&metric.base_src, metric.base);
         let head_ok = measured(&metric.head_src, metric.head);
+
+        if is_floor {
+            if !head_ok {
+                if base_ok || metric.security_check {
+                    security = SecurityStatus::Fail;
+                    hard_floor_failures.push(format!("{} (unmeasured on head)", metric.id));
+                }
+                continue;
+            }
+            if metric.security_check {
+                if let Some(value) = metric.head {
+                    if !quality_value_passes(metric.higher, value) {
+                        security = SecurityStatus::Fail;
+                        hard_floor_failures.push(metric.id.clone());
+                        continue;
+                    }
+                }
+            }
+            if base_ok {
+                axis_measured.insert(metric.axis.clone());
+                let base = metric.base.unwrap_or(0.0);
+                let head = metric.head.unwrap_or(0.0);
+                // Hard floors always enforce a strict zero band, even when `noisy = true`.
+                match movement(base, head, 0.0, metric.higher) {
+                    Movement::Regressed => {
+                        security = SecurityStatus::Fail;
+                        hard_floor_failures.push(metric.id.clone());
+                    }
+                    Movement::Improved => {
+                        clean_improved.insert(metric.axis.clone());
+                        if metric.enabler {
+                            cleanliness_credits.push(metric.id.clone());
+                        }
+                    }
+                    Movement::Unchanged => {}
+                }
+            }
+            continue;
+        }
+
         if base_ok && !head_ok {
             lost.push(metric.id.clone());
         }
@@ -185,6 +284,9 @@ pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
                         noisy_improved = true;
                     } else {
                         clean_improved.insert(metric.axis.clone());
+                        if metric.enabler {
+                            cleanliness_credits.push(metric.id.clone());
+                        }
                     }
                 }
                 Movement::Regressed => {
@@ -197,15 +299,57 @@ pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
                             .push(metric.id.clone());
                     }
                 }
-                Movement::Unchanged => {}
+                Movement::Unchanged => {
+                    if (head - base).abs() > f64::EPSILON {
+                        within_band_axes.insert(metric.axis.clone());
+                    }
+                }
             }
         }
     }
 
+    let mut held_axes: Vec<String> = axis_measured
+        .iter()
+        .filter(|axis| {
+            !clean_improved.contains(*axis)
+                && !clean_regressed.contains_key(*axis)
+                && !within_band_axes.contains(*axis)
+        })
+        .cloned()
+        .collect();
+    held_axes.sort();
+    cleanliness_credits.sort();
+    cleanliness_credits.dedup();
+    let improved_axes: Vec<String> = clean_improved.iter().cloned().collect();
+    let summary = ParetoSummary {
+        improved_axes: improved_axes.clone(),
+        held_axes,
+        within_band_axes: within_band_axes.into_iter().collect(),
+        cleanliness_credits,
+        security: security.name().to_string(),
+        hard_floor_failures: hard_floor_failures.clone(),
+    };
+
+    // Security hard floor is non-tradable and evaluated strictly before quality and Pareto.
+    if security == SecurityStatus::Fail {
+        return (
+            Verdict::Fail {
+                reasons: vec![format!(
+                    "security floor violated: {}",
+                    hard_floor_failures.join(", ")
+                )],
+            },
+            summary,
+        );
+    }
+
     if saw_quality && quality == Quality::Fail {
-        return Verdict::Fail {
-            reasons: vec!["quality checks failed".to_string()],
-        };
+        return (
+            Verdict::Fail {
+                reasons: vec!["quality checks failed".to_string()],
+            },
+            summary,
+        );
     }
 
     if !clean_regressed.is_empty() {
@@ -213,19 +357,22 @@ pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
         for (axis, ids) in &clean_regressed {
             reasons.push(format!("{axis} regressed ({})", ids.join(", ")));
         }
-        return Verdict::Fail { reasons };
+        return (Verdict::Fail { reasons }, summary);
     }
 
     // A metric the base measured and the head did not (a timeout, a crash, a
     // missing tool, a removed metric) could be hiding a regression, even when
     // a sibling on the same axis was measured.
     if !lost.is_empty() {
-        return Verdict::CannotJudge {
-            reasons: vec![format!(
-                "measured on base, not on head: {}",
-                lost.join(", ")
-            )],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec![format!(
+                    "measured on base, not on head: {}",
+                    lost.join(", ")
+                )],
+            },
+            summary,
+        );
     }
 
     let mut unmeasured_axes = Vec::new();
@@ -236,51 +383,69 @@ pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
     }
 
     if saw_quality && quality == Quality::Unmeasured {
-        return Verdict::CannotJudge {
-            reasons: vec!["quality checks were not measured".to_string()],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec!["quality checks were not measured".to_string()],
+            },
+            summary,
+        );
     }
     if noisy_regressed {
-        return Verdict::CannotJudge {
-            reasons: vec!["a noisy row regressed; it cannot decide the gate".to_string()],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec!["a noisy row regressed; it cannot decide the gate".to_string()],
+            },
+            summary,
+        );
     }
     if !unmeasured_axes.is_empty() && clean_improved.is_empty() {
-        return Verdict::CannotJudge {
-            reasons: vec![format!("unmeasured: {}", unmeasured_axes.join(", "))],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec![format!("unmeasured: {}", unmeasured_axes.join(", "))],
+            },
+            summary,
+        );
     }
-    // An axis that was only unmeasured does not block when another axis was
-    // measured and the unmeasured one had no comparable row. It does block
-    // when that axis appears and nothing on it was measured: the caller marks
-    // those metrics unmeasured and they land in `unmeasured_axes`. If a clean
-    // improvement exists elsewhere, an affected-but-unmeasured axis still
-    // withholds judgement.
     if !unmeasured_axes.is_empty() {
-        return Verdict::CannotJudge {
-            reasons: vec![format!("unmeasured: {}", unmeasured_axes.join(", "))],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec![format!("unmeasured: {}", unmeasured_axes.join(", "))],
+            },
+            summary,
+        );
     }
     // A feature build is not asked to improve anything, only to make nothing that gates worse.
     if clean_improved.is_empty() && matches!(mode, GateMode::Build { .. }) {
-        return Verdict::Pass {
-            improved: Vec::new(),
-        };
+        return (
+            Verdict::Pass {
+                improved: Vec::new(),
+            },
+            summary,
+        );
     }
     if clean_improved.is_empty() {
         if noisy_improved {
-            return Verdict::CannotJudge {
-                reasons: vec!["the only improvement is a noisy row".to_string()],
-            };
+            return (
+                Verdict::CannotJudge {
+                    reasons: vec!["the only improvement is a noisy row".to_string()],
+                },
+                summary,
+            );
         }
-        return Verdict::Fail {
-            reasons: vec!["no axis improved beyond noise".to_string()],
-        };
+        return (
+            Verdict::Fail {
+                reasons: vec!["no axis improved beyond noise".to_string()],
+            },
+            summary,
+        );
     }
 
-    let mut improved: Vec<String> = clean_improved.into_iter().collect();
-    improved.sort();
-    Verdict::Pass { improved }
+    (
+        Verdict::Pass {
+            improved: improved_axes,
+        },
+        summary,
+    )
 }
 
 #[cfg(test)]
@@ -303,6 +468,9 @@ mod tests {
             axis: axis.into(),
             higher,
             quality_check: quality,
+            security_check: false,
+            hard_floor: false,
+            enabler: false,
             shadow: false,
             base: Some(base),
             head: Some(head),
@@ -542,5 +710,84 @@ mod tests {
     fn boundary_equality_is_not_an_improvement() {
         assert_eq!(movement(10.0, 10.5, 0.5, true), Movement::Unchanged);
         assert_eq!(movement(10.0, 10.5001, 0.5, true), Movement::Improved);
+    }
+
+    #[test]
+    fn security_hard_floor_uses_zero_band_and_cannot_be_traded_for_other_axes() {
+        let mut sec = row("secret_hits", "security", false, 0.0, 1.0, 10.0, false);
+        sec.hard_floor = true;
+        sec.noisy = true;
+        let (verdict, summary) = super::judge_detailed(
+            &GateInput {
+                same_machine: true,
+                metrics: vec![
+                    row("fmt", "quality", true, 1.0, 1.0, 0.0, true),
+                    row("speed_s", "speed", false, 100.0, 20.0, 5.0, false),
+                    row("size_b", "size", false, 1000.0, 100.0, 5.0, false),
+                    sec,
+                ],
+            },
+            &GateMode::Audit,
+        );
+        assert_eq!(summary.security, "fail");
+        assert!(
+            matches!(verdict, Verdict::Fail { ref reasons } if reasons.iter().any(|r| r.contains("secret_hits"))),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn security_hard_floor_missing_on_head_fails_immediately() {
+        let mut sec = row("unsafe_count", "security", false, 0.0, 0.0, 0.0, false);
+        sec.hard_floor = true;
+        sec.head = None;
+        sec.head_src = "unmeasured".into();
+        let (verdict, summary) = super::judge_detailed(
+            &GateInput {
+                same_machine: true,
+                metrics: vec![
+                    row("fmt", "quality", true, 1.0, 1.0, 0.0, true),
+                    row("size_b", "size", false, 100.0, 50.0, 0.0, false),
+                    sec,
+                ],
+            },
+            &GateMode::Build {
+                report_only: ["unsafe_count".to_string()].into_iter().collect(),
+            },
+        );
+        assert_eq!(summary.security, "fail");
+        assert!(
+            matches!(verdict, Verdict::Fail { ref reasons } if reasons.iter().any(|r| r.contains("unsafe_count"))),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn enabler_metric_earns_cleanliness_credit_in_audit_mode() {
+        let mut cycles = row(
+            "module_cycle_members",
+            "anti_fragility",
+            false,
+            4.0,
+            2.0,
+            0.0,
+            false,
+        );
+        cycles.enabler = true;
+        let (verdict, summary) = super::judge_detailed(
+            &GateInput {
+                same_machine: true,
+                metrics: vec![
+                    row("fmt", "quality", true, 1.0, 1.0, 0.0, true),
+                    row("speed_s", "speed", false, 100.0, 101.0, 5.0, false),
+                    cycles,
+                ],
+            },
+            &GateMode::Audit,
+        );
+        assert!(matches!(verdict, Verdict::Pass { .. }), "{verdict:?}");
+        assert_eq!(summary.cleanliness_credits, vec!["module_cycle_members"]);
+        assert_eq!(summary.within_band_axes, vec!["speed"]);
+        assert_eq!(summary.security, "pass");
     }
 }

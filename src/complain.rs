@@ -104,6 +104,7 @@ pub fn complain(
         fix: None,
         held: 0,
         waiver: None,
+        waiver_expires: None,
         shadow: false,
     };
     let line = serde_json::to_string(&finding).map_err(|error| msg(format!("json: {error}")))?;

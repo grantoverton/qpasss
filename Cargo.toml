@@ -1,14 +1,16 @@
 [workspace]
+# Own workspace so `cargo install --path cargo-qpass` does not build the rest of
+# the tree and does not inherit the parent release profile. Cargo stops walking
+# at this manifest because it has `[workspace]`.
 
 [package]
 name = "cargo-qpass"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/grantoverton/qpass-audit"
 publish = false
-description = "QPASS audit: a noise-banded Pareto gate for quality, performance, anti-fragility, speed, and size."
+description = "QPASSS audit: a 6-axis noise-banded Pareto gate for quality, performance, anti-fragility, speed, size, and non-tradable security."
 readme = "README.md"
 
 [dependencies]

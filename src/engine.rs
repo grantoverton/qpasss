@@ -48,6 +48,8 @@ pub struct RunOpts {
     pub budget_sec: Option<u64>,
     pub tokens: Option<u64>,
     pub offline: bool,
+    pub lead: Option<String>,
+    pub hypothesis: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +60,9 @@ pub struct RunReport {
     pub budget_exceeded: bool,
     pub invalid_output: bool,
     pub quality: String,
+    pub security: String,
+    #[serde(default)]
+    pub lead: Option<String>,
     pub resumed: bool,
     pub out: String,
     pub notes: Vec<String>,
@@ -81,6 +86,10 @@ pub struct GateReport {
     pub verdict: String,
     /// `audit` (every metric gates, one axis must improve) or `build`.
     pub mode: String,
+    pub security: String,
+    #[serde(default)]
+    pub lead: Option<String>,
+    pub pareto: gate::ParetoSummary,
     pub exit: u8,
     pub improved: Vec<String>,
     pub reasons: Vec<String>,
@@ -303,7 +312,18 @@ pub fn measure_at(
 /// `head` may be `latest`: the newest measured row. `base` may be `previous`:
 /// the newest measured row before the head from the same pass on the same
 /// machine, so each build is judged against the build before it.
+#[cfg(test)]
 pub fn gate_at(root: &Path, base: &str, head: &str, mode: &str) -> Result<GateReport> {
+    gate_at_with_lead(root, base, head, mode, None)
+}
+
+pub fn gate_at_with_lead(
+    root: &Path,
+    base: &str,
+    head: &str,
+    mode: &str,
+    lead: Option<&str>,
+) -> Result<GateReport> {
     let cfg = load_cfg(root)?;
     let mode = gate_mode(&cfg, mode)?;
     let rows = load_metric_rows(&root.join(&cfg.paths.out).join("metrics.jsonl"))?;
@@ -336,11 +356,16 @@ pub fn gate_at(root: &Path, base: &str, head: &str, mode: &str) -> Result<GateRe
         }
         &rows[base_index]
     };
-    let mut report = verdict_report(&judge_rows_in(&cfg, base_row, head_row, &mode));
+    let (verdict, pareto) = judge_rows_detailed(&cfg, base_row, head_row, &mode);
+    let mut report = verdict_report_with_summary(&verdict, pareto);
     report.mode = mode.name().to_string();
+    report.lead = lead
+        .map(str::to_string)
+        .or_else(|| head_row.lead.clone())
+        .or_else(|| cfg.iteration.lead.clone());
     report.base = base_row.run_id.clone();
     report.head = head_row.run_id.clone();
-    report.rows = compared_rows(base_row, head_row, &mode);
+    report.rows = compared_rows(&cfg, base_row, head_row, &mode);
     Ok(report)
 }
 
@@ -390,13 +415,23 @@ fn gate_mode(cfg: &Config, name: &str) -> Result<GateMode> {
 }
 
 /// One line per metric so a person sees what moved, not only the verdict.
-fn compared_rows(base: &MetricsRow, head: &MetricsRow, mode: &GateMode) -> Vec<GateRow> {
-    compare_metrics(base, head)
+fn compared_rows(
+    cfg: &Config,
+    base: &MetricsRow,
+    head: &MetricsRow,
+    mode: &GateMode,
+) -> Vec<GateRow> {
+    compare_metrics(cfg, base, head)
         .into_iter()
         .map(|metric| {
-            let band = metric.base_band.max(metric.head_band);
+            let is_floor = metric.hard_floor || metric.security_check;
+            let band = if is_floor {
+                0.0
+            } else {
+                metric.base_band.max(metric.head_band)
+            };
             let movement = match (metric.base, metric.head) {
-                _ if metric.shadow => "shadow",
+                _ if metric.shadow && !is_floor => "shadow",
                 (Some(base), Some(head))
                     if metric.base_src != "unmeasured" && metric.head_src != "unmeasured" =>
                 {
@@ -408,7 +443,7 @@ fn compared_rows(base: &MetricsRow, head: &MetricsRow, mode: &GateMode) -> Vec<G
                 }
                 _ => "unmeasured",
             };
-            let gates = !metric.shadow && mode.gates(&metric.id);
+            let gates = is_floor || (!metric.shadow && mode.gates(&metric.id));
             GateRow {
                 id: metric.id,
                 axis: metric.axis,
@@ -449,9 +484,19 @@ pub fn check_outputs(root: &Path) -> Result<CheckReport> {
             errors.push(err.to_string());
         }
     }
+    let today = now_rfc3339().chars().take(10).collect::<String>();
     for line in read_jsonl(&out.join("findings.jsonl"))? {
-        if let Err(err) = parse_finding(&line) {
-            errors.push(err.to_string());
+        match parse_finding(&line) {
+            Ok(finding) => {
+                if finding.status == "waived" {
+                    if let Some(exp) = finding.waiver_expires.as_deref() {
+                        if exp < today.as_str() {
+                            errors.push(format!("waiver expired: {} ({exp})", finding.id));
+                        }
+                    }
+                }
+            }
+            Err(err) => errors.push(err.to_string()),
         }
     }
     for line in read_jsonl(&out.join("metrics.jsonl"))? {
@@ -669,29 +714,40 @@ fn hist_pair(base: &MetricsRow, head: &MetricsRow) -> Vec<HistMetric> {
 
 #[cfg(test)]
 fn judge_rows(cfg: &Config, base: &MetricsRow, head: &MetricsRow) -> Verdict {
-    judge_rows_in(cfg, base, head, &GateMode::Audit)
+    judge_rows_detailed(cfg, base, head, &GateMode::Audit).0
 }
 
-fn judge_rows_in(cfg: &Config, base: &MetricsRow, head: &MetricsRow, mode: &GateMode) -> Verdict {
+fn judge_rows_detailed(
+    cfg: &Config,
+    base: &MetricsRow,
+    head: &MetricsRow,
+    mode: &GateMode,
+) -> (Verdict, gate::ParetoSummary) {
     if base.audit_type != head.audit_type {
-        return Verdict::CannotJudge {
-            reasons: vec![format!(
-                "different audit types: {} and {}",
-                base.audit_type, head.audit_type
-            )],
-        };
+        return (
+            Verdict::CannotJudge {
+                reasons: vec![format!(
+                    "different audit types: {} and {}",
+                    base.audit_type, head.audit_type
+                )],
+            },
+            gate::ParetoSummary {
+                security: "unmeasured".into(),
+                ..gate::ParetoSummary::default()
+            },
+        );
     }
     let same = !cfg.machine.require_same || base.machine.fingerprint == head.machine.fingerprint;
-    gate::judge_in(
+    gate::judge_detailed(
         &GateInput {
             same_machine: same,
-            metrics: compare_metrics(base, head),
+            metrics: compare_metrics(cfg, base, head),
         },
         mode,
     )
 }
 
-fn compare_metrics(base: &MetricsRow, head: &MetricsRow) -> Vec<Compared> {
+fn compare_metrics(cfg: &Config, base: &MetricsRow, head: &MetricsRow) -> Vec<Compared> {
     let mut ids = BTreeSet::new();
     for value in base.values.iter().chain(head.values.iter()) {
         ids.insert(value.id.clone());
@@ -702,11 +758,21 @@ fn compare_metrics(base: &MetricsRow, head: &MetricsRow) -> Vec<Compared> {
         let head_value = head.values.iter().find(|value| value.id == id);
         let sample = base_value.or(head_value);
         let Some(sample) = sample else { continue };
+        let security_check = base_value.map(|v| v.security_check).unwrap_or(false)
+            || head_value.map(|v| v.security_check).unwrap_or(false);
+        let hard_floor = base_value.map(|v| v.hard_floor).unwrap_or(false)
+            || head_value.map(|v| v.hard_floor).unwrap_or(false)
+            || cfg.is_hard_floor(&sample.axis);
+        let enabler = base_value.map(|v| v.enabler).unwrap_or(false)
+            || head_value.map(|v| v.enabler).unwrap_or(false);
         metrics.push(Compared {
             id,
             axis: sample.axis.clone(),
             higher: sample.direction == "higher",
             quality_check: sample.quality_check,
+            security_check,
+            hard_floor,
+            enabler,
             shadow: sample.shadow,
             base: base_value.and_then(|value| value.v),
             head: head_value.and_then(|value| value.v),
@@ -732,15 +798,27 @@ fn compare_metrics(base: &MetricsRow, head: &MetricsRow) -> Vec<Compared> {
 }
 
 fn verdict_report(verdict: &Verdict) -> GateReport {
+    verdict_report_with_summary(verdict, gate::ParetoSummary::default())
+}
+
+fn verdict_report_with_summary(verdict: &Verdict, pareto: gate::ParetoSummary) -> GateReport {
     let (improved, reasons) = match verdict {
         Verdict::Pass { improved } => (improved.clone(), Vec::new()),
         Verdict::Fail { reasons } | Verdict::CannotJudge { reasons } => {
             (Vec::new(), reasons.clone())
         }
     };
+    let security = if pareto.security.is_empty() {
+        "pass".to_string()
+    } else {
+        pareto.security.clone()
+    };
     GateReport {
         verdict: verdict.name().to_string(),
         mode: GateMode::Audit.name().to_string(),
+        security,
+        lead: None,
+        pareto,
         exit: verdict.code(),
         improved,
         reasons,
@@ -810,6 +888,11 @@ fn new_state(cfg: &Config, machine: &Machine, opts: &RunOpts) -> State {
         machine: machine.stamp.clone(),
         takeover: Vec::new(),
         noop: false,
+        lead: opts.lead.clone().or_else(|| cfg.iteration.lead.clone()),
+        hypothesis: opts
+            .hypothesis
+            .clone()
+            .or_else(|| cfg.iteration.hypothesis.clone()),
     }
 }
 
@@ -1022,7 +1105,16 @@ fn step_checks(root: &Path, out: &Path, cfg: &Config, state: &State) -> Result<(
             } else {
                 check.scan.as_str()
             };
-            let measured = natives::measure(root, native, &check.scope, &cfg.scope.ignore)?;
+            let measured = natives::measure_with_opts(
+                root,
+                native,
+                &check.scope,
+                &natives::ScanOpts {
+                    ignore: &cfg.scope.ignore,
+                    unsafe_allow: &cfg.scope.unsafe_allow,
+                    secret_ignore: &cfg.scope.secret_ignore,
+                },
+            )?;
             for site in measured.sites {
                 findings.push(finding_from_site(
                     cfg,
@@ -1149,6 +1241,21 @@ fn step_record(
     } else {
         quality_of(&values)
     };
+    let security = if state.noop {
+        "pass".to_string()
+    } else {
+        security_of(&values)
+    };
+    let mut row_notes = notes.to_vec();
+    for finding in &existing {
+        if finding.status == "waived" {
+            if let Some(exp) = finding.waiver_expires.as_deref() {
+                if exp < day.as_str() {
+                    row_notes.push(format!("waiver expired: {} ({exp})", finding.id));
+                }
+            }
+        }
+    }
     let row = MetricsRow {
         schema: SCHEMA_METRICS.to_string(),
         audit_type: cfg.audit_type.clone(),
@@ -1159,6 +1266,8 @@ fn step_record(
         machine: machine.stamp.clone(),
         values,
         quality: quality.clone(),
+        security: Some(security),
+        lead: state.lead.clone(),
         audit: AuditCost {
             wall_s: started.elapsed().as_secs_f64(),
             tokens: opts.tokens,
@@ -1169,7 +1278,7 @@ fn step_record(
     };
     let line = serde_json::to_string(&row).map_err(|err| msg(format!("json: {err}")))?;
     atomic::append_jsonl(&out.join("metrics.jsonl"), &line)?;
-    write_report(out, cfg, state, &row, notes)?;
+    write_report(out, cfg, state, &row, &row_notes)?;
     Ok(())
 }
 
@@ -1189,9 +1298,19 @@ fn check_outputs_from(out: &Path) -> Result<CheckReport> {
         // The state on disk still has the lock; validate after this step's caller saves.
         let _ = text;
     }
+    let today = now_rfc3339().chars().take(10).collect::<String>();
     for line in read_jsonl(&out.join("findings.jsonl"))? {
-        if let Err(err) = parse_finding(&line) {
-            errors.push(err.to_string());
+        match parse_finding(&line) {
+            Ok(finding) => {
+                if finding.status == "waived" {
+                    if let Some(exp) = finding.waiver_expires.as_deref() {
+                        if exp < today.as_str() {
+                            errors.push(format!("waiver expired: {} ({exp})", finding.id));
+                        }
+                    }
+                }
+            }
+            Err(err) => errors.push(err.to_string()),
         }
     }
     for line in read_jsonl(&out.join("metrics.jsonl"))? {
@@ -1341,7 +1460,16 @@ fn measure_one(
         metric.native.as_str()
     };
     // Sites become findings only through a `[[checks]]` scan, so a metric keeps the count.
-    let measured = natives::measure(root, native, &metric.scope, &cfg.scope.ignore)?;
+    let measured = natives::measure_with_opts(
+        root,
+        native,
+        &metric.scope,
+        &natives::ScanOpts {
+            ignore: &cfg.scope.ignore,
+            unsafe_allow: &cfg.scope.unsafe_allow,
+            secret_ignore: &cfg.scope.secret_ignore,
+        },
+    )?;
     Ok(vec![metric_value(
         cfg,
         machine,
@@ -1573,7 +1701,9 @@ fn metric_value(
     why: Option<String>,
 ) -> MetricValue {
     let measured = value.is_some() && why.as_deref() != Some("timeout");
-    let noisy = measured && !metric.counted && machine::timings_noisy(machine);
+    let hard_floor = metric.security_check || cfg.is_hard_floor(&metric.axis);
+    let counted = metric.counted || hard_floor;
+    let noisy = measured && !counted && machine::timings_noisy(machine);
     let baseline = value.unwrap_or(0.0);
     let band = if measured {
         gate::noise_band(
@@ -1581,7 +1711,7 @@ fn metric_value(
             baseline,
             metric.tolerance,
             cfg.noise.percent,
-            metric.counted,
+            counted,
         )
     } else {
         0.0
@@ -1595,8 +1725,11 @@ fn metric_value(
         id: metric.id.clone(),
         axis: metric.axis.clone(),
         direction: metric_direction(cfg, metric),
-        counted: metric.counted,
+        counted,
         quality_check: metric.quality_check,
+        security_check: metric.security_check,
+        hard_floor,
+        enabler: metric.enabler,
         shadow: metric.shadow,
         v: value,
         band,
@@ -1620,6 +1753,7 @@ fn metric_direction(cfg: &Config, metric: &crate::config::MetricCfg) -> String {
 }
 
 fn unmeasured(metric: &crate::config::MetricCfg, why: impl Into<String>) -> MetricValue {
+    let hard_floor = metric.security_check || metric.axis == "security";
     MetricValue {
         id: metric.id.clone(),
         axis: metric.axis.clone(),
@@ -1628,8 +1762,11 @@ fn unmeasured(metric: &crate::config::MetricCfg, why: impl Into<String>) -> Metr
         } else {
             metric.direction.clone()
         },
-        counted: metric.counted,
+        counted: metric.counted || hard_floor,
         quality_check: metric.quality_check,
+        security_check: metric.security_check,
+        hard_floor,
+        enabler: metric.enabler,
         shadow: metric.shadow,
         v: None,
         band: 0.0,
@@ -1667,6 +1804,32 @@ fn quality_of(values: &[MetricValue]) -> String {
     }
 }
 
+fn security_of(values: &[MetricValue]) -> String {
+    let checks: Vec<&MetricValue> = values
+        .iter()
+        .filter(|value| (value.security_check || value.hard_floor) && !value.shadow)
+        .collect();
+    if checks.is_empty() {
+        return "pass".into();
+    }
+    if checks.iter().any(|value| !value.is_measured()) {
+        return "unmeasured".into();
+    }
+    let failed = checks.iter().any(|value| {
+        let number = value.v.unwrap_or(0.0);
+        if value.direction == "lower" {
+            number > 0.0
+        } else {
+            number < 1.0
+        }
+    });
+    if failed {
+        "fail".into()
+    } else {
+        "pass".into()
+    }
+}
+
 fn noop_value() -> MetricValue {
     MetricValue {
         id: "noop".into(),
@@ -1674,6 +1837,9 @@ fn noop_value() -> MetricValue {
         direction: "higher".into(),
         counted: true,
         quality_check: false,
+        security_check: false,
+        hard_floor: false,
+        enabler: false,
         shadow: true,
         v: Some(1.0),
         band: 0.0,
@@ -1727,6 +1893,7 @@ fn finding_from_site(cfg: &Config, check: &str, rule: &str, site: &Site, shadow:
         fix: None,
         held: 0,
         waiver: None,
+        waiver_expires: None,
         shadow,
     }
 }
@@ -1791,6 +1958,11 @@ fn write_report(
     ));
     text.push_str("\n## Quality\n\n");
     text.push_str(&row.quality);
+    text.push_str("\n\n## Security\n\n");
+    text.push_str(row.security.as_deref().unwrap_or("pass"));
+    if let Some(lead) = row.lead.as_deref() {
+        text.push_str(&format!("\n\nlead: {lead}"));
+    }
     text.push_str("\n\n## Notes\n\n");
     if notes.is_empty() {
         text.push_str("none\n");
@@ -1817,14 +1989,14 @@ fn write_report(
 fn report_from(state: &State, out: &Path, resumed: bool, notes: Vec<String>) -> RunReport {
     // This run's own row, never the last row in the log: a run that stopped
     // before its record step must not report an older run's quality.
-    let quality = read_jsonl(&out.join("metrics.jsonl"))
+    let (quality, security) = read_jsonl(&out.join("metrics.jsonl"))
         .unwrap_or_default()
         .iter()
         .rev()
         .filter_map(|line| parse_metrics(line).ok())
         .find(|row| row.run_id == state.run_id)
-        .map(|row| row.quality)
-        .unwrap_or_else(|| "unmeasured".to_string());
+        .map(|row| (row.quality, row.security.unwrap_or_else(|| "pass".into())))
+        .unwrap_or_else(|| ("unmeasured".to_string(), "unmeasured".to_string()));
     RunReport {
         run_id: state.run_id.clone(),
         finished: state.finished,
@@ -1832,6 +2004,8 @@ fn report_from(state: &State, out: &Path, resumed: bool, notes: Vec<String>) -> 
         budget_exceeded: state.budget_exceeded,
         invalid_output: state.invalid_output,
         quality,
+        security,
+        lead: state.lead.clone(),
         resumed,
         out: out.display().to_string(),
         notes,
@@ -1969,6 +2143,8 @@ mod tests {
             budget_sec: Some(60),
             tokens: Some(3),
             offline: true,
+            lead: None,
+            hypothesis: None,
         };
         let first = run(&opts).expect("run");
         assert!(first.finished, "{first:?}");
@@ -1996,6 +2172,8 @@ mod tests {
             machine,
             values,
             quality: "pass".into(),
+            security: Some("pass".into()),
+            lead: None,
             audit: crate::model::AuditCost {
                 wall_s: 1.0,
                 tokens: None,
@@ -2013,6 +2191,9 @@ mod tests {
             direction: "lower".into(),
             counted,
             quality_check: false,
+            security_check: false,
+            hard_floor: false,
+            enabler: false,
             shadow: false,
             v: Some(v),
             band,
@@ -2153,6 +2334,8 @@ mod tests {
             budget_sec: Some(30),
             tokens: None,
             offline: true,
+            lead: None,
+            hypothesis: None,
         };
         let first = run(&opts).expect("run");
         assert!(first.finished, "{first:?}");
@@ -2190,6 +2373,8 @@ mod tests {
             budget_sec: Some(60),
             tokens: None,
             offline: true,
+            lead: None,
+            hypothesis: None,
         };
 
         let mut unfinished = super::new_state(&cfg, &machine, &opts);
@@ -2289,5 +2474,40 @@ mod tests {
         fs::write(out.join("metrics.jsonl"), text).expect("log");
         let report = super::replay_at(dir.path(), &cand).expect("replay");
         assert_eq!(report.verdict, "cannot_judge", "{report:?}");
+    }
+
+    #[test]
+    fn v1_metrics_row_without_v2_fields_still_deserializes_and_gates() {
+        let dir = tempfile::tempdir().expect("temp");
+        fs::write(
+            dir.path().join("qpass.toml"),
+            "schema = \"qpass.config.v1\"\n",
+        )
+        .expect("cfg");
+        let base = metrics_row("base", vec![value("bytes", "size", true, 100.0, 0.0)]);
+        let head = metrics_row("head", vec![value("bytes", "size", true, 90.0, 0.0)]);
+        let strip = |row: &crate::model::MetricsRow| {
+            let mut val = serde_json::to_value(row).expect("val");
+            let obj = val.as_object_mut().expect("obj");
+            obj.remove("security");
+            obj.remove("lead");
+            for item in obj["values"].as_array_mut().expect("vals") {
+                let m = item.as_object_mut().expect("m");
+                m.remove("security_check");
+                m.remove("hard_floor");
+                m.remove("enabler");
+            }
+            serde_json::to_string(&val).expect("line")
+        };
+        let out = dir.path().join(".qpass");
+        fs::create_dir_all(&out).expect("out");
+        fs::write(
+            out.join("metrics.jsonl"),
+            format!("{}\n{}\n", strip(&base), strip(&head)),
+        )
+        .expect("log");
+        let report = super::gate_at(dir.path(), "previous", "latest", "audit").expect("gate");
+        assert_eq!(report.verdict, "pass", "{report:?}");
+        assert_eq!(report.security, "pass", "{report:?}");
     }
 }

@@ -325,3 +325,71 @@ fn human_flag_prints_summary_without_altering_default_json() {
     let human_text = String::from_utf8_lossy(&human_status.stdout);
     assert!(human_text.contains("finished=true"), "{human_text}");
 }
+
+#[test]
+fn secret_regression_fails_gate_even_in_build_mode_and_lead_persists() {
+    let dir = plain_repo();
+    let cfg = fs::read_to_string(dir.path().join("qpass.toml")).expect("cfg");
+    let cfg = cfg.replacen(
+        "native = \"source_bytes\"\n",
+        "native = \"source_bytes\"\nreport_only_in_build = true\n",
+        1,
+    );
+    fs::write(dir.path().join("qpass.toml"), cfg).expect("cfg");
+
+    let run1 = qpass(
+        dir.path(),
+        &[
+            "run",
+            "--pass",
+            "full",
+            "--jobs",
+            "1",
+            "--lead",
+            "lead-a",
+            "--hypothesis",
+            "baseline",
+        ],
+    );
+    assert!(
+        run1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run1.stdout)
+    );
+    assert_eq!(envelope(&run1)["data"]["security"], "pass");
+    assert_eq!(envelope(&run1)["data"]["lead"], "lead-a");
+
+    let fake_key = format!("AKIA{}", "A1B2C3D4E5F6G7H8");
+    fs::write(dir.path().join("leak.txt"), format!("aws={fake_key}\n")).expect("leak");
+
+    let run2 = qpass(
+        dir.path(),
+        &["run", "--pass", "full", "--jobs", "1", "--lead", "lead-b"],
+    );
+    assert!(
+        run2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run2.stdout)
+    );
+    assert_eq!(envelope(&run2)["data"]["security"], "fail");
+
+    let build = qpass(
+        dir.path(),
+        &[
+            "gate", "--base", "previous", "--head", "latest", "--mode", "build",
+        ],
+    );
+    let body = envelope(&build);
+    assert_eq!(build.status.code(), Some(1), "{body}");
+    assert_eq!(body["data"]["verdict"], "fail", "{body}");
+    assert_eq!(body["data"]["security"], "fail", "{body}");
+    assert_eq!(body["data"]["lead"], "lead-b", "{body}");
+    assert!(
+        body["data"]["reasons"]
+            .as_array()
+            .expect("reasons")
+            .iter()
+            .any(|r| r.as_str().unwrap_or("").contains("secret_hits")),
+        "{body}"
+    );
+}

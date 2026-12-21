@@ -1,11 +1,12 @@
 //! `qpass.toml`. Axes, budgets, plugins, and routing rules are data. Missing pieces
-//! fall back to the five QPASS axes and the built-in escalation list.
+//! fall back to the six QPASSS axes (including non-tradable `security`) and the
+//! built-in escalation list.
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::SCHEMA_CONFIG;
+use crate::model::{SCHEMA_CONFIG, SCHEMA_CONFIG_V2};
 use crate::util::{msg, read_to_string, Result};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -33,6 +34,8 @@ pub struct Config {
     pub routing: RoutingCfg,
     #[serde(default)]
     pub skills: SkillsCfg,
+    #[serde(default)]
+    pub iteration: IterationCfg,
     #[serde(default)]
     pub plugins: Vec<PluginCfg>,
     #[serde(default)]
@@ -112,14 +115,33 @@ impl Default for PathsCfg {
 pub struct ScopeCfg {
     #[serde(default = "default_ignore")]
     pub ignore: Vec<String>,
+    /// Paths or globs explicitly allowed to contain Rust `unsafe` in `unsafe_count`.
+    #[serde(default)]
+    pub unsafe_allow: Vec<String>,
+    /// Paths or globs ignored by `secret_hits` (for example synthetic test fixtures).
+    #[serde(default)]
+    pub secret_ignore: Vec<String>,
 }
 
 impl Default for ScopeCfg {
     fn default() -> Self {
         Self {
             ignore: default_ignore(),
+            unsafe_allow: Vec::new(),
+            secret_ignore: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct IterationCfg {
+    /// Explicit owner identifier (`LEAD_FOR_ITERATION`) recorded on runs.
+    #[serde(default)]
+    pub lead: Option<String>,
+    /// Short description of the active optimization hypothesis.
+    #[serde(default)]
+    pub hypothesis: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +168,17 @@ pub struct AxisCfg {
     pub id: String,
     #[serde(default = "default_true")]
     pub higher_is_better: bool,
+    /// When true, metrics on this axis always use a zero regression band and
+    /// cannot be deferred with `report_only_in_build`. Defaults to `true` for
+    /// `id = "security"` when omitted (so `qpass.config.v1` configs remain valid).
+    #[serde(default)]
+    pub hard_floor: Option<bool>,
+}
+
+impl AxisCfg {
+    pub fn is_hard_floor(&self) -> bool {
+        self.hard_floor.unwrap_or(self.id == "security")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -241,6 +274,13 @@ pub struct MetricCfg {
     pub counted: bool,
     #[serde(default)]
     pub quality_check: bool,
+    /// Hard-floor security check evaluated before quality and Pareto trade-offs.
+    #[serde(default)]
+    pub security_check: bool,
+    /// Marks structural cleanliness/enabler metrics (cycles, panics, monoliths,
+    /// dead code, duplicate crates) that earn Cleanliness/Enabler Credit in audit mode.
+    #[serde(default)]
+    pub enabler: bool,
     #[serde(default)]
     pub optional: bool,
     #[serde(default)]
@@ -419,7 +459,7 @@ impl Config {
 
     pub fn load_str(text: &str) -> Result<Self> {
         let mut cfg: Self = toml::from_str(text).map_err(|err| msg(format!("config: {err}")))?;
-        if cfg.schema != SCHEMA_CONFIG {
+        if !matches!(cfg.schema.as_str(), SCHEMA_CONFIG | SCHEMA_CONFIG_V2) {
             return Err(msg(format!("unknown config schema {}", cfg.schema)));
         }
         cfg.normalize();
@@ -450,6 +490,9 @@ impl Config {
         for metric in &mut self.metrics {
             if metric.direction.is_empty() {
                 metric.direction = default_direction(&metric.axis, &self.axes);
+            }
+            if metric.security_check || is_hard_floor_axis(&self.axes, &metric.axis) {
+                metric.counted = true;
             }
         }
     }
@@ -485,6 +528,19 @@ impl Config {
             }
             if !ids.insert(metric.id.as_str()) {
                 return Err(msg(format!("metric id {} is used twice", metric.id)));
+            }
+            let hard_floor = metric.security_check || is_hard_floor_axis(&self.axes, &metric.axis);
+            if hard_floor && metric.report_only_in_build {
+                return Err(msg(format!(
+                    "security / hard-floor metric {} cannot set report_only_in_build = true",
+                    metric.id
+                )));
+            }
+            if metric.security_check && metric.shadow {
+                return Err(msg(format!(
+                    "security_check metric {} cannot set shadow = true",
+                    metric.id
+                )));
             }
             let native = match metric.kind.as_str() {
                 "native" => Some(metric.native.as_str()),
@@ -563,6 +619,17 @@ impl Config {
             .map(|item| item.higher_is_better)
             .unwrap_or(true)
     }
+
+    pub fn is_hard_floor(&self, axis: &str) -> bool {
+        is_hard_floor_axis(&self.axes, axis)
+    }
+}
+
+pub fn is_hard_floor_axis(axes: &[AxisCfg], axis: &str) -> bool {
+    axes.iter()
+        .find(|item| item.id == axis)
+        .map(AxisCfg::is_hard_floor)
+        .unwrap_or(axis == "security")
 }
 
 fn check_direction(direction: &str, id: &str) -> Result<()> {
@@ -622,22 +689,32 @@ pub fn default_axes() -> Vec<AxisCfg> {
         AxisCfg {
             id: "quality".into(),
             higher_is_better: true,
+            hard_floor: Some(false),
         },
         AxisCfg {
             id: "performance".into(),
             higher_is_better: true,
+            hard_floor: Some(false),
         },
         AxisCfg {
             id: "anti_fragility".into(),
             higher_is_better: false,
+            hard_floor: Some(false),
         },
         AxisCfg {
             id: "speed".into(),
             higher_is_better: false,
+            hard_floor: Some(false),
         },
         AxisCfg {
             id: "size".into(),
             higher_is_better: false,
+            hard_floor: Some(false),
+        },
+        AxisCfg {
+            id: "security".into(),
+            higher_is_better: false,
+            hard_floor: Some(true),
         },
     ]
 }
@@ -666,6 +743,11 @@ pub fn default_escalate() -> Vec<EscalateRule> {
             "security-boundary",
             &["security_boundary"],
             "Security-boundary code.",
+        ),
+        rule(
+            "hard-floor-metric",
+            &["hard_floor_metric"],
+            "Changes a hard-floor security metric or scanner rule.",
         ),
         rule("hot-path", &["hot_path"], "Hot-path data or memory layout."),
         rule("model-input", &["model_input"], "Model input change."),
@@ -721,8 +803,35 @@ mod tests {
         let generic = Config::load_str(template_generic()).expect("generic template");
         assert_eq!(generic.audit_type, "software");
         let bare = Config::load_str("schema = \"qpass.config.v1\"\n").expect("bare");
-        assert_eq!(bare.axes.len(), 5);
+        assert_eq!(bare.axes.len(), 6);
+        assert!(bare.is_hard_floor("security"));
         assert!(!bare.routing.escalate.is_empty());
+    }
+
+    #[test]
+    fn security_hard_floor_rules_and_v2_schema_are_enforced() {
+        let cfg = Config::load_str(
+            "schema = \"qpass.config.v2\"\n\
+             [scope]\nunsafe_allow = [\"crates/sandbox/**\"]\nsecret_ignore = [\"tests/fixtures/**\"]\n\
+             [iteration]\nlead = \"lead-42\"\nhypothesis = \"drop duplicate parse\"\n\
+             [[metrics]]\nid = \"sec_scan\"\naxis = \"security\"\nkind = \"native\"\nnative = \"secret_hits\"\n\
+             [[metrics]]\nid = \"cycles\"\naxis = \"anti_fragility\"\nenabler = true\nkind = \"native\"\nnative = \"module_cycle_members\"\n",
+        )
+        .expect("v2 config");
+        assert!(cfg.metrics[0].counted);
+        assert!(cfg.is_hard_floor(&cfg.metrics[0].axis));
+        assert!(cfg.metrics[1].enabler);
+        assert_eq!(cfg.iteration.lead.as_deref(), Some("lead-42"));
+
+        let err = refused(
+            "[[metrics]]\nid = \"sec_defer\"\naxis = \"security\"\nreport_only_in_build = true\nkind = \"native\"\nnative = \"secret_hits\"\n",
+        );
+        assert!(err.contains("report_only_in_build"), "{err}");
+
+        let err = refused(
+            "[[metrics]]\nid = \"sec_shadow\"\naxis = \"security\"\nsecurity_check = true\nshadow = true\nkind = \"native\"\nnative = \"secret_hits\"\n",
+        );
+        assert!(err.contains("shadow"), "{err}");
     }
 
     fn refused(extra: &str) -> String {

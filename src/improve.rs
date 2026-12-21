@@ -169,6 +169,9 @@ fn judge_pair(pair: &[HistMetric], percent: f64) -> Verdict {
                 axis: metric.axis.clone(),
                 higher: metric.higher,
                 quality_check: metric.quality_check,
+                security_check: false,
+                hard_floor: false,
+                enabler: false,
                 shadow: false,
                 base: Some(metric.base),
                 head: Some(metric.head),
@@ -192,6 +195,9 @@ fn count_metric(id: &str, axis: &str, higher: bool, value: u32) -> Compared {
         axis: axis.to_string(),
         higher,
         quality_check: false,
+        security_check: false,
+        hard_floor: false,
+        enabler: false,
         shadow: false,
         base: Some(0.0),
         head: Some(f64::from(value)),
@@ -233,6 +239,7 @@ mod tests {
             fix: None,
             held: 0,
             waiver: None,
+            waiver_expires: None,
             shadow: false,
         }
     }
