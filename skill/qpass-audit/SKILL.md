@@ -1,12 +1,12 @@
 ---
 name: qpass-audit
-description: "Run a two-part 6-axis QPASSS continuous improvement and security audit on any repository (with or without CI): (1) fast pre-push diff scanning via qpass check; (2) systematic per-domain Pareto discovery hunting bloat, implicit state machines, duplicated logic, dead code, redundant serialization/locks, slow paths, and security boundary gaps; and (3) quantitative before/after gating via qpass init, qpass run, and qpass gate with a non-tradable security hard floor (band = 0), Layer A/B finding graduation, and cross-family claudversarial verification."
+description: "Run a two-part 6-axis QPASSS continuous improvement and security audit on any repository (with or without CI): (1) fast pre-push diff scanning via qpass check; (2) systematic per-domain Pareto discovery hunting bloat, implicit state machines, duplicated logic, dead code, redundant serialization/locks, slow paths, and security boundary gaps; and (3) quantitative before/after gating via qpass init, qpass run, and qpass gate with a security hard floor (band = 0), Layer A/B finding graduation, and cross-family claudversarial verification."
 license: LicenseRef-MITNC-1.1
 ---
 
 # QPASSS Audit (`cargo-qpass` v0.3.0+)
 
-**QPASSS** extends 5-axis QPASS (**Quality**, **Performance**, **Anti-fragility**, **Speed**, **Size**) with a **non-tradable 6th axis: `security`** (`band = 0`, never tradable for Speed, Size, or convenience). It works locally and offline on any repository, with or without CI.
+**QPASSS** extends 5-axis QPASS (**Quality**, **Performance**, **Anti-fragility**, **Speed**, **Size**) with a **6th hard-floor axis: `security`** (`band = 0`, never tradable for Speed, Size, or convenience). It works locally and offline on any repository, with or without CI.
 
 1. **Fast Pre-Push Check (`qpass check`):** Single-pass diff check on added lines only — catches secrets, personal paths, AI-credit trailers, Rust panics, `unsafe`, XSS sinks, CI bypasses, and optional commit-email mismatches in ~1–2 seconds with zero config.
 2. **Part 1 — Discovery Audit:** Sweep each domain in parallel read-only passes hunting bloat, collapsible implicit state machines, duplicated logic, dead code, redundant serialization/allocations/locks, slow build/runtime paths, and trust-boundary gaps.

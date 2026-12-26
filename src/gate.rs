@@ -171,7 +171,7 @@ pub fn judge_in(input: &GateInput, mode: &GateMode) -> Verdict {
     judge_detailed(input, mode).0
 }
 
-/// Evaluates security hard floors (`band = 0`, non-tradable) before quality and
+/// Evaluates security hard floors (`band = 0`) before quality and
 /// multi-axis Pareto comparisons, returning both the verdict and structured summary.
 pub fn judge_detailed(input: &GateInput, mode: &GateMode) -> (Verdict, ParetoSummary) {
     if !input.same_machine {
@@ -330,7 +330,7 @@ pub fn judge_detailed(input: &GateInput, mode: &GateMode) -> (Verdict, ParetoSum
         hard_floor_failures: hard_floor_failures.clone(),
     };
 
-    // Security hard floor is non-tradable and evaluated strictly before quality and Pareto.
+    // Security hard floor is evaluated strictly before quality and Pareto.
     if security == SecurityStatus::Fail {
         return (
             Verdict::Fail {

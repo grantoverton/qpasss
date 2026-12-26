@@ -17,7 +17,7 @@ use crate::util::Error;
 #[command(
     name = "qpass",
     version,
-    about = "QPASSS: local-first 6-axis Pareto gate for quality, performance, anti-fragility, speed, size, and non-tradable security"
+    about = "QPASSS: local-first 6-axis Pareto gate for quality, performance, anti-fragility, speed, size, and security"
 )]
 struct Cli {
     /// Print a versioned JSON object on stdout.

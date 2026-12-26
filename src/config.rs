@@ -1,5 +1,5 @@
 //! `qpass.toml`. Axes, budgets, plugins, and routing rules are data. Missing pieces
-//! fall back to the six QPASSS axes (including non-tradable `security`) and the
+//! fall back to the six QPASSS axes (including `security` hard floor) and the
 //! built-in escalation list.
 
 use std::path::Path;
