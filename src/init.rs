@@ -119,6 +119,56 @@ kind = "native"
 native = "gate_bypass_hits"
 
 [[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
+
+[[metrics]]
+id = "prod_test_dep_hits"
+axis = "anti_fragility"
+direction = "lower"
+tier = 0
+counted = true
+enabler = true
+kind = "native"
+native = "prod_test_dep_hits"
+
+[[metrics]]
+id = "dead_code_allow_hits"
+axis = "anti_fragility"
+direction = "lower"
+tier = 0
+counted = true
+enabler = true
+kind = "native"
+native = "dead_code_allow_hits"
+
+[[metrics]]
+id = "monolith_files"
+axis = "anti_fragility"
+direction = "lower"
+tier = 0
+counted = true
+enabler = true
+kind = "native"
+native = "monolith_files"
+
+[[metrics]]
+id = "lockfile_duplicate_crates"
+axis = "size"
+direction = "lower"
+tier = 0
+counted = true
+enabler = true
+kind = "native"
+native = "lockfile_duplicate_crates"
+
+[[metrics]]
 id = "fmt_ok"
 axis = "quality"
 direction = "higher"
@@ -205,6 +255,16 @@ kind = "native"
 native = "gate_bypass_hits"
 
 [[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
+
+[[metrics]]
 id = "test_ok"
 axis = "quality"
 direction = "higher"
@@ -278,6 +338,25 @@ kind = "native"
 native = "gate_bypass_hits"
 
 [[metrics]]
+id = "xss_sink_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+kind = "native"
+native = "xss_sink_hits"
+
+[[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
+
+[[metrics]]
 id = "test_ok"
 axis = "quality"
 direction = "higher"
@@ -349,6 +428,16 @@ counted = true
 shadow = true
 kind = "native"
 native = "gate_bypass_hits"
+
+[[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
 
 [[metrics]]
 id = "vet_ok"
@@ -425,6 +514,16 @@ kind = "native"
 native = "gate_bypass_hits"
 
 [[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
+
+[[metrics]]
 id = "test_ok"
 axis = "quality"
 direction = "higher"
@@ -483,6 +582,16 @@ kind = "native"
 native = "gate_bypass_hits"
 
 [[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
+
+[[metrics]]
 id = "commands_ok"
 axis = "quality"
 direction = "higher"
@@ -533,6 +642,16 @@ counted = true
 shadow = true
 kind = "native"
 native = "gate_bypass_hits"
+
+[[metrics]]
+id = "hygiene_hits"
+axis = "security"
+direction = "lower"
+tier = 0
+counted = true
+shadow = true
+kind = "native"
+native = "hygiene_hits"
 
 [[metrics]]
 id = "commands_ok"

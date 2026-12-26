@@ -1,10 +1,11 @@
-//! QPASS audit core. The gate, logs, scope hashes, and resume loop are generic.
+//! QPASSS audit core. The gate, diff checker, logs, scope hashes, and resume loop are generic.
 //! Rust support and repo-defined commands are plugins.
 
 #![forbid(unsafe_code)]
 
 mod atomic;
 mod audit_type;
+mod check;
 mod complain;
 mod config;
 mod engine;

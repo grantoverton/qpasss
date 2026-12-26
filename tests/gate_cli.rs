@@ -393,3 +393,54 @@ fn secret_regression_fails_gate_even_in_build_mode_and_lead_persists() {
         "{body}"
     );
 }
+
+#[test]
+fn check_command_and_qpasss_alias_work_without_config() {
+    let dir = tempfile::tempdir().expect("temp");
+    let root = dir.path();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::create_dir_all(root.join("src")).expect("src");
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> u8 { 1 }\n").expect("lib");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let qpasss_bin = PathBuf::from(env!("CARGO_BIN_EXE_qpasss"));
+    let clean = Command::new(&qpasss_bin)
+        .args(["check", "--base", "HEAD", "--json", "--root"])
+        .arg(root)
+        .output()
+        .expect("qpasss check clean");
+    assert_eq!(clean.status.code(), Some(0), "{clean:?}");
+    assert_eq!(envelope(&clean)["data"]["ok"], true);
+
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn ok() -> u8 { 1 }\npub fn bad(v: Option<u8>) -> u8 { v.unwrap() }\n",
+    )
+    .expect("lib bad");
+    let dirty = Command::new(&qpasss_bin)
+        .args(["check", "--base", "HEAD", "--human", "--root"])
+        .arg(root)
+        .output()
+        .expect("qpasss check dirty");
+    assert_eq!(dirty.status.code(), Some(1), "{dirty:?}");
+    let out = String::from_utf8_lossy(&dirty.stdout);
+    assert!(out.contains("FAIL"), "{out}");
+    assert!(out.contains("panics=1"), "{out}");
+}

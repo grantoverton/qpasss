@@ -46,6 +46,12 @@ pub const NATIVES: &[&str] = &[
     "secret_hits",
     "unsafe_count",
     "gate_bypass_hits",
+    "xss_sink_hits",
+    "hygiene_hits",
+    "prod_test_dep_hits",
+    "dead_code_allow_hits",
+    "monolith_files",
+    "lockfile_duplicate_crates",
     "crate_edges",
     "crate_fan_in_max",
     "crate_fan_out_max",
@@ -81,6 +87,10 @@ pub const SCANS: &[&str] = &[
     "secret_hits",
     "unsafe_count",
     "gate_bypass_hits",
+    "xss_sink_hits",
+    "hygiene_hits",
+    "prod_test_dep_hits",
+    "dead_code_allow_hits",
 ];
 
 pub fn measure(root: &Path, native: &str, scope: &str, ignore: &[String]) -> Result<NativeOut> {
@@ -158,6 +168,60 @@ pub fn measure_with_opts(
         }
         "gate_bypass_hits" => {
             let sites = scan_files(root, &dirs, opts, ScanKind::GateBypass)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "xss_sink_hits" => {
+            let sites = scan_files(root, &dirs, opts, ScanKind::XssSink)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "hygiene_hits" => {
+            let sites = scan_files(root, &dirs, opts, ScanKind::Hygiene)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "prod_test_dep_hits" => {
+            let sites = scan_prod_test_deps(root, &dirs, ignore)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "dead_code_allow_hits" => {
+            let sites = scan_files(root, &dirs, opts, ScanKind::DeadCodeAllow)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "monolith_files" => {
+            let sites = scan_monolith_files(root, &dirs, ignore)?;
+            Ok(NativeOut {
+                value: Some(sites.len() as f64),
+                spread: 0.0,
+                why: None,
+                sites,
+            })
+        }
+        "lockfile_duplicate_crates" => {
+            let sites = scan_lockfile_duplicate_crates(root, &dirs, ignore)?;
             Ok(NativeOut {
                 value: Some(sites.len() as f64),
                 spread: 0.0,
@@ -532,6 +596,9 @@ enum ScanKind {
     Secret,
     Unsafe,
     GateBypass,
+    XssSink,
+    Hygiene,
+    DeadCodeAllow,
 }
 
 fn scan_files(
@@ -591,12 +658,29 @@ fn scan_files(
                     continue;
                 }
             }
+            ScanKind::XssSink => {
+                if !is_web_source_file(&rel) || is_web_test_file(&rel) {
+                    continue;
+                }
+            }
+            ScanKind::Hygiene => {
+                if is_hygiene_excluded(&rel)
+                    || opts.secret_ignore.iter().any(|pat| glob_match(pat, &rel))
+                {
+                    continue;
+                }
+            }
+            ScanKind::DeadCodeAllow => {
+                if !rust_file || is_test_file(&rel) {
+                    continue;
+                }
+            }
             ScanKind::Todo => {}
         }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
-        if matches!(kind, ScanKind::Secret) && is_binary_bytes(&bytes) {
+        if matches!(kind, ScanKind::Secret | ScanKind::Hygiene) && is_binary_bytes(&bytes) {
             continue;
         }
         let Ok(text) = String::from_utf8(bytes) else {
@@ -608,6 +692,9 @@ fn scan_files(
             ScanKind::Secret => scan_secrets(&text),
             ScanKind::Unsafe => scan_unsafe_rust(&text),
             ScanKind::GateBypass => scan_gate_bypasses(&text),
+            ScanKind::XssSink => scan_xss_sinks(&text),
+            ScanKind::Hygiene => scan_hygiene(&text),
+            ScanKind::DeadCodeAllow => scan_dead_code_allows(&text),
         };
         for (line, site_kind, snippet) in found {
             sites.push(Site {
@@ -624,7 +711,7 @@ fn scan_files(
 /// Integration tests, benchmarks, examples, `test.rs`, `tests.rs`,
 /// `test_helpers.rs`, `*_test.rs`, `*_tests.rs`, and `test_*.rs` are test code:
 /// skipped consistently across `panic_count` and `module_cycle_members`.
-fn is_test_file(rel: &str) -> bool {
+pub(crate) fn is_test_file(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     let Some((&file, dirs)) = parts.split_last() else {
         return false;
@@ -643,7 +730,7 @@ fn is_test_file(rel: &str) -> bool {
 
 /// Exclude test files plus Cargo build scripts (`build.rs` outside `src/`) and
 /// binary entrypoints (`src/bin/`) from `panic_count`.
-fn is_panic_excluded(rel: &str) -> bool {
+pub(crate) fn is_panic_excluded(rel: &str) -> bool {
     if is_test_file(rel) {
         return true;
     }
@@ -1149,12 +1236,12 @@ fn scan_todos(src: &str) -> Vec<(u32, String, String)> {
         .collect()
 }
 
-fn is_binary_bytes(bytes: &[u8]) -> bool {
+pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     let check = bytes.len().min(4096);
     bytes[..check].contains(&0)
 }
 
-fn is_secret_excluded(rel: &str) -> bool {
+pub(crate) fn is_secret_excluded(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file = lower.rsplit('/').next().unwrap_or(&lower);
     if matches!(
@@ -1179,7 +1266,7 @@ fn is_secret_excluded(rel: &str) -> bool {
     BIN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
-fn is_ci_or_script_file(rel: &str) -> bool {
+pub(crate) fn is_ci_or_script_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let file = lower.rsplit('/').next().unwrap_or(&lower);
     if file == "makefile" || lower.ends_with(".mk") {
@@ -1199,6 +1286,41 @@ fn is_ci_or_script_file(rel: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+pub(crate) fn is_web_source_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    [
+        ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte", ".html",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+pub(crate) fn is_web_test_file(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "__tests__" | "tests" | "e2e" | "fixtures" | "dist" | "build" | "node_modules"
+        )
+    }) {
+        return true;
+    }
+    let file = parts.last().copied().unwrap_or(&lower);
+    file.contains(".test.") || file.contains(".spec.")
+}
+
+pub(crate) fn is_hygiene_excluded(rel: &str) -> bool {
+    if is_secret_excluded(rel) {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    parts
+        .iter()
+        .any(|part| matches!(*part, ".qpass" | "fixtures" | "testdata"))
+}
+
 fn secret_patterns() -> &'static [(&'static str, Regex)] {
     static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
@@ -1209,10 +1331,21 @@ fn secret_patterns() -> &'static [(&'static str, Regex)] {
                 r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}\b",
             ),
             ("aws_access_key", r"\bAKIA[0-9A-Z]{16}\b"),
+            ("google_api_key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+            ("stripe_live_key", r"\b[sr]k_live_[0-9A-Za-z]{20,}\b"),
             ("github_token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
             ("github_pat", r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
             ("slack_token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
             ("huggingface_token", r"\bhf_[A-Za-z0-9]{30,}\b"),
+            (
+                "jwt_token",
+                r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+            ),
+            ("bearer_token", r"(?i)\bBearer\s+[A-Za-z0-9._-]{24,}\b"),
+            (
+                "secret_assignment",
+                r#"(?i)\b(?:SECRET_KEY|PRIVATE_KEY|API_SECRET)\s*[:=]\s*["'][A-Za-z0-9/+_=.-]{16,}["']"#,
+            ),
             (
                 "pem_private_key",
                 r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----",
@@ -1230,7 +1363,26 @@ fn secret_patterns() -> &'static [(&'static str, Regex)] {
 }
 
 fn is_placeholder_match(matched: &str) -> bool {
-    let body = matched.rsplit(['-', '_']).next().unwrap_or(matched);
+    let lower = matched.to_ascii_lowercase();
+    if [
+        "example",
+        "changeme",
+        "placeholder",
+        "dummy",
+        "your_",
+        "fake_",
+        "<",
+        ">",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok))
+    {
+        return true;
+    }
+    let body = matched
+        .rsplit(['-', '_', ' ', '"', '\'', '=', ':'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(matched);
     if body.len() >= 12 {
         let mut chars = body.chars();
         if let Some(first) = chars.next() {
@@ -1242,8 +1394,8 @@ fn is_placeholder_match(matched: &str) -> bool {
     false
 }
 
-/// Scans UTF-8 source text for common leaked API keys, private key headers, and
-/// private `.ts.net` hostnames. Always redacts matched secrets in returned snippets.
+/// Scans UTF-8 source text for common leaked API keys, tokens, secret assignments,
+/// private key headers, and overlay hostnames. Always redacts matched secrets in returned snippets.
 pub fn scan_secrets(src: &str) -> Vec<(u32, String, String)> {
     let mut out = Vec::new();
     for (idx, line) in src.lines().enumerate() {
@@ -1254,7 +1406,9 @@ pub fn scan_secrets(src: &str) -> Vec<(u32, String, String)> {
                 if claimed.iter().any(|(s, e)| m.start() < *e && *s < m.end()) {
                     continue;
                 }
-                if *name != "pem_private_key" && is_placeholder_match(m.as_str()) {
+                if !matches!(*name, "pem_private_key" | "tailscale_hostname")
+                    && is_placeholder_match(m.as_str())
+                {
                     continue;
                 }
                 claimed.push((m.start(), m.end()));
@@ -1282,6 +1436,70 @@ fn unsafe_patterns() -> &'static [(&'static str, Regex)] {
     })
 }
 
+/// Returns non-comment Rust attribute lines outside balanced `#[cfg(test)]` items.
+fn non_test_rust_attr_lines(src: &str) -> Vec<(u32, &str)> {
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    let mut pending_cfg_test = false;
+    let mut test_brace_depth: usize = 0;
+    for (idx, line) in src.lines().enumerate() {
+        let trimmed = line.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            in_block_comment = true;
+            continue;
+        }
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if test_brace_depth > 0 {
+            test_brace_depth += trimmed.matches('{').count();
+            test_brace_depth = test_brace_depth.saturating_sub(trimmed.matches('}').count());
+            continue;
+        }
+        if trimmed.starts_with("#[") && is_cfg_test_line(trimmed) {
+            if !trimmed.contains('{') && !trimmed.ends_with(';') {
+                pending_cfg_test = true;
+            }
+            continue;
+        }
+        if pending_cfg_test {
+            if trimmed.ends_with(';') {
+                pending_cfg_test = false;
+                continue;
+            }
+            let opens = trimmed.matches('{').count();
+            let closes = trimmed.matches('}').count();
+            if opens > 0 {
+                pending_cfg_test = false;
+                test_brace_depth = opens.saturating_sub(closes);
+                continue;
+            }
+        }
+        let code_part = trimmed.split("//").next().unwrap_or("");
+        if code_part.starts_with("#[") || code_part.starts_with("#![") {
+            let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            out.push((line_no, code_part.trim()));
+        }
+    }
+    out
+}
+
+fn is_cfg_test_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("#[") else {
+        return false;
+    };
+    let Some(end) = rest.find(']') else {
+        return false;
+    };
+    is_cfg_test_attr(&rest[..end])
+}
+
 /// Counts `unsafe` blocks/items and `allow(unsafe_code)` attributes in non-test
 /// Rust source using the balanced `#[cfg(test)]`-stripping lexer.
 pub fn scan_unsafe_rust(src: &str) -> Vec<(u32, String, String)> {
@@ -1303,62 +1521,63 @@ pub fn scan_unsafe_rust(src: &str) -> Vec<(u32, String, String)> {
             }
         }
     }
-    // `code_lines` consumes `#[...]` attributes, so check `allow(unsafe_code)` directly
-    // on non-comment attribute lines outside `#[cfg(test)]` blocks.
-    let mut in_block_comment = false;
-    let mut pending_cfg_test = false;
-    let mut test_brace_depth: usize = 0;
-    for (idx, line) in raw.iter().enumerate() {
-        let trimmed = line.trim();
-        if in_block_comment {
-            if trimmed.contains("*/") {
-                in_block_comment = false;
-            }
-            continue;
-        }
-        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
-            in_block_comment = true;
-            continue;
-        }
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        if test_brace_depth > 0 {
-            test_brace_depth += trimmed.matches('{').count();
-            test_brace_depth = test_brace_depth.saturating_sub(trimmed.matches('}').count());
-            continue;
-        }
-        if trimmed.starts_with("#[") && trimmed.contains("cfg") && trimmed.contains("test") {
-            pending_cfg_test = true;
-            continue;
-        }
-        if pending_cfg_test {
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-                continue;
-            }
-            let opens = trimmed.matches('{').count();
-            let closes = trimmed.matches('}').count();
-            if opens > 0 {
-                pending_cfg_test = false;
-                test_brace_depth = opens.saturating_sub(closes);
-                continue;
-            }
-        }
-        let code_part = trimmed.split("//").next().unwrap_or("");
-        if (code_part.starts_with("#[") || code_part.starts_with("#!["))
-            && code_part.contains("allow")
-            && code_part.contains("unsafe_code")
-        {
-            let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+    for (line_no, code_part) in non_test_rust_attr_lines(src) {
+        if code_part.contains("allow") && code_part.contains("unsafe_code") {
             out.push((
                 line_no,
                 "allow_unsafe_code".to_string(),
-                trimmed.chars().take(160).collect(),
+                code_part.chars().take(160).collect(),
             ));
         }
     }
     out.sort_by_key(|(line, _, _)| *line);
+    out
+}
+
+fn is_unconditional_dead_code_allow(code_part: &str) -> bool {
+    if !code_part.contains("allow") || !code_part.contains("dead_code") {
+        return false;
+    }
+    let compact: String = code_part.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = compact
+        .strip_prefix("#![")
+        .or_else(|| compact.strip_prefix("#["))
+        .and_then(|s| s.strip_suffix(']'));
+    let Some(inner) = inner else {
+        return false;
+    };
+    if let Some(args) = strip_ident_call(inner, "allow") {
+        return split_top_level_commas(args)
+            .iter()
+            .any(|item| item.trim() == "dead_code");
+    }
+    if let Some(cfg_args) = strip_ident_call(inner, "cfg_attr") {
+        let parts = split_top_level_commas(cfg_args);
+        if parts.len() >= 2 && parts[0].trim() == "not(test)" {
+            return parts[1..].iter().any(|part| {
+                strip_ident_call(part.trim(), "allow").is_some_and(|args| {
+                    split_top_level_commas(args)
+                        .iter()
+                        .any(|item| item.trim() == "dead_code")
+                })
+            });
+        }
+    }
+    false
+}
+
+/// Scans non-test Rust source for unconditional `allow(dead_code)` suppressions.
+pub fn scan_dead_code_allows(src: &str) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    for (line_no, code_part) in non_test_rust_attr_lines(src) {
+        if is_unconditional_dead_code_allow(code_part) {
+            out.push((
+                line_no,
+                "allow_dead_code".to_string(),
+                code_part.chars().take(160).collect(),
+            ));
+        }
+    }
     out
 }
 
@@ -1377,17 +1596,120 @@ fn gate_bypass_patterns() -> &'static [(&'static str, Regex)] {
     })
 }
 
-/// Scans CI workflow and check script files for gate-bypass patterns.
+fn exit_zero_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bexit\s+0\b").ok()).as_ref()
+}
+
+fn skip_reason_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b(?:skip(?:ped|ping)?|not found|missing|absent)\b").ok())
+        .as_ref()
+}
+
+fn strip_hash_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Scans CI workflow and check script files for gate-bypass patterns, including
+/// silent missing-tool or skipped `exit 0` passes.
 pub fn scan_gate_bypasses(src: &str) -> Vec<(u32, String, String)> {
     let mut out = Vec::new();
+    let mut prev_non_comment: Vec<String> = Vec::new();
     for (idx, raw) in src.lines().enumerate() {
         let trimmed = raw.trim();
-        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let code_part = strip_hash_comment(trimmed).trim();
+        if code_part.is_empty() {
             continue;
         }
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         for (name, re) in gate_bypass_patterns() {
-            if re.is_match(trimmed) {
+            if re.is_match(code_part) {
+                out.push((
+                    line_no,
+                    (*name).to_string(),
+                    trimmed.chars().take(160).collect(),
+                ));
+            }
+        }
+        if let (Some(exit_re), Some(skip_re)) = (exit_zero_re(), skip_reason_re()) {
+            if exit_re.is_match(code_part)
+                && (skip_re.is_match(code_part)
+                    || prev_non_comment.iter().any(|p| skip_re.is_match(p)))
+            {
+                out.push((
+                    line_no,
+                    "silent_skip_exit_zero".to_string(),
+                    trimmed.chars().take(160).collect(),
+                ));
+            }
+        }
+        if prev_non_comment.len() == 2 {
+            prev_non_comment.remove(0);
+        }
+        prev_non_comment.push(code_part.to_string());
+    }
+    out
+}
+
+fn xss_sink_patterns() -> &'static [(&'static str, Regex)] {
+    static PATTERNS: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let specs = [
+            ("inner_html", r"\.innerHTML\s*="),
+            ("outer_html", r"\.outerHTML\s*="),
+            ("dangerously_set_inner_html", r"\bdangerouslySetInnerHTML\b"),
+            ("document_write", r"\bdocument\.write(?:ln)?\s*\("),
+        ];
+        specs
+            .into_iter()
+            .filter_map(|(name, pat)| Regex::new(pat).ok().map(|re| (name, re)))
+            .collect()
+    })
+}
+
+/// Scans non-test web/UI source text for unsafe DOM/HTML sinks.
+pub fn scan_xss_sinks(src: &str) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    let mut in_block_comment = false;
+    for (idx, raw) in src.lines().enumerate() {
+        let trimmed = raw.trim();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") && !trimmed.contains("*/") {
+            in_block_comment = true;
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with("<!--") || trimmed.starts_with('*') {
+            continue;
+        }
+        let code_part = trimmed.split("//").next().unwrap_or("");
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        for (name, re) in xss_sink_patterns() {
+            if re.is_match(code_part) {
                 out.push((
                     line_no,
                     (*name).to_string(),
@@ -1397,6 +1719,375 @@ pub fn scan_gate_bypasses(src: &str) -> Vec<(u32, String, String)> {
         }
     }
     out
+}
+
+fn hygiene_patterns() -> &'static (Option<Regex>, Option<Regex>, Option<Regex>) {
+    static PATTERNS: OnceLock<(Option<Regex>, Option<Regex>, Option<Regex>)> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        (
+            Regex::new(r"(?:^|[^A-Za-z0-9_])/(?:Users|home)/([A-Za-z0-9._-]+)/").ok(),
+            Regex::new(r"(?:^|[^A-Za-z0-9_])/Volumes/([A-Za-z0-9._-]+)/").ok(),
+            Regex::new(
+                r"(?i)^\s*(?:Co-Authored-By:\s*.*(?:claude|anthropic|cursor|copilot|devin|openai|gpt|gemini)|Generated[- ]by:\s*\S+)",
+            )
+            .ok(),
+        )
+    })
+}
+
+fn is_placeholder_user(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "user"
+            | "username"
+            | "name"
+            | "example"
+            | "alice"
+            | "bob"
+            | "runner"
+            | "ci"
+            | "dev"
+            | "ubuntu"
+            | "vscode"
+            | "codespace"
+            | "app"
+            | "node"
+            | "rust"
+            | "builder"
+            | "root"
+            | "yourname"
+    )
+}
+
+fn is_placeholder_volume(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "data" | "disk" | "example" | "volume"
+    )
+}
+
+/// Scans UTF-8 text for leaked personal home paths, external volume paths, and
+/// AI-credit trailers. Always redacts personal path segments in returned snippets.
+pub fn scan_hygiene(src: &str) -> Vec<(u32, String, String)> {
+    let (user_re, vol_re, trailer_re) = hygiene_patterns();
+    let mut out = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if let Some(re) = user_re {
+            for cap in re.captures_iter(line) {
+                if let Some(user) = cap.get(1).map(|m| m.as_str()) {
+                    if !is_placeholder_user(user) {
+                        out.push((
+                            line_no,
+                            "absolute_user_path".to_string(),
+                            "<redacted:absolute_user_path>".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(re) = vol_re {
+            for cap in re.captures_iter(line) {
+                if let Some(vol) = cap.get(1).map(|m| m.as_str()) {
+                    if !is_placeholder_volume(vol) {
+                        out.push((
+                            line_no,
+                            "volume_path".to_string(),
+                            "<redacted:volume_path>".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(re) = trailer_re {
+            if re.is_match(line) {
+                out.push((
+                    line_no,
+                    "ai_credit_trailer".to_string(),
+                    "<redacted:ai_credit_trailer>".to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+const TEST_ONLY_CRATES: &[&str] = &[
+    "proptest",
+    "wiremock",
+    "mockito",
+    "insta",
+    "criterion",
+    "quickcheck",
+    "fake",
+    "mockall",
+    "rstest",
+    "trybuild",
+    "assert_cmd",
+    "predicates",
+    "httpmock",
+];
+
+const TEST_ONLY_FEATURES: &[&str] = &["testing", "test-util", "dev-fixtures", "mock", "mocks"];
+
+fn find_dep_line(manifest: &str, dep_name: &str) -> u32 {
+    let mut in_prod_deps = false;
+    for (idx, raw) in manifest.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') {
+            in_prod_deps = trimmed == "[dependencies]"
+                || trimmed == "[workspace.dependencies]"
+                || (trimmed.starts_with("[target.") && trimmed.ends_with(".dependencies]"));
+            continue;
+        }
+        if !in_prod_deps || trimmed.starts_with('#') {
+            continue;
+        }
+        let key = trimmed.split('=').next().unwrap_or("").trim();
+        if key == dep_name || key.trim_matches('"') == dep_name {
+            return u32::try_from(idx + 1).unwrap_or(1);
+        }
+    }
+    1
+}
+
+fn check_dep_table(
+    rel: &str,
+    manifest_text: &str,
+    table: &toml::map::Map<String, toml::Value>,
+    sites: &mut Vec<Site>,
+) {
+    for (dep_name, dep_val) in table {
+        let line = find_dep_line(manifest_text, dep_name);
+        if TEST_ONLY_CRATES.contains(&dep_name.as_str()) {
+            sites.push(Site {
+                path: rel.to_string(),
+                line,
+                kind: "prod_test_crate".to_string(),
+                snippet: format!("{dep_name} in normal dependencies"),
+            });
+        }
+        if let Some(features) = dep_val
+            .as_table()
+            .and_then(|t| t.get("features"))
+            .and_then(|v| v.as_array())
+        {
+            for feat in features.iter().filter_map(|v| v.as_str()) {
+                if TEST_ONLY_FEATURES.contains(&feat) {
+                    sites.push(Site {
+                        path: rel.to_string(),
+                        line,
+                        kind: "prod_test_feature".to_string(),
+                        snippet: format!(
+                            "{dep_name} enables feature `{feat}` in normal dependencies"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn scan_prod_test_deps(root: &Path, dirs: &[String], ignore: &[String]) -> Result<Vec<Site>> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        let abs = if dir == "." {
+            root.to_path_buf()
+        } else {
+            root.join(dir)
+        };
+        if abs.is_file() {
+            files.push(abs);
+        } else if abs.exists() {
+            walk_files(&abs, ignore, &mut files).map_err(|err| io_err(&abs, err))?;
+        }
+    }
+    files.sort();
+    files.dedup();
+    let mut sites = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel
+            .split('/')
+            .any(|p| matches!(p, "tests" | "examples" | "benches" | "fixtures"))
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        if let Some(deps) = doc.get("dependencies").and_then(|v| v.as_table()) {
+            check_dep_table(&rel, &text, deps, &mut sites);
+        }
+        if let Some(ws_deps) = doc
+            .get("workspace")
+            .and_then(|v| v.get("dependencies"))
+            .and_then(|v| v.as_table())
+        {
+            check_dep_table(&rel, &text, ws_deps, &mut sites);
+        }
+        if let Some(targets) = doc.get("target").and_then(|v| v.as_table()) {
+            for target_val in targets.values() {
+                if let Some(t_deps) = target_val.get("dependencies").and_then(|v| v.as_table()) {
+                    check_dep_table(&rel, &text, t_deps, &mut sites);
+                }
+            }
+        }
+    }
+    Ok(sites)
+}
+
+const MONOLITH_LINE_LIMIT: usize = 3_000;
+
+fn is_source_code_ext(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    [
+        ".rs", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".c", ".cc", ".cpp",
+        ".h", ".hpp", ".zig", ".metal", ".cu", ".swift", ".kt", ".java", ".rb", ".sh", ".css",
+        ".vue", ".svelte",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn scan_monolith_files(root: &Path, dirs: &[String], ignore: &[String]) -> Result<Vec<Site>> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        let abs = if dir == "." {
+            root.to_path_buf()
+        } else {
+            root.join(dir)
+        };
+        if abs.is_file() {
+            files.push(abs);
+        } else if abs.exists() {
+            walk_files(&abs, ignore, &mut files).map_err(|err| io_err(&abs, err))?;
+        }
+    }
+    files.sort();
+    files.dedup();
+    let mut sites = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_secret_excluded(&rel)
+            || !is_source_code_ext(&rel)
+            || is_test_file(&rel)
+            || is_web_test_file(&rel)
+            || rel.split('/').any(|p| {
+                matches!(
+                    p,
+                    "tests"
+                        | "fixtures"
+                        | "testdata"
+                        | "vendor"
+                        | "dist"
+                        | "node_modules"
+                        | ".qpass"
+                )
+            })
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if is_binary_bytes(&bytes) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let count = text.lines().count();
+        if count > MONOLITH_LINE_LIMIT {
+            sites.push(Site {
+                path: rel,
+                line: u32::try_from(count).unwrap_or(u32::MAX),
+                kind: "monolith_file".to_string(),
+                snippet: format!("{count} lines (> {MONOLITH_LINE_LIMIT})"),
+            });
+        }
+    }
+    Ok(sites)
+}
+
+fn scan_lockfile_duplicate_crates(
+    root: &Path,
+    dirs: &[String],
+    ignore: &[String],
+) -> Result<Vec<Site>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut locks = Vec::new();
+    let root_lock = root.join("Cargo.lock");
+    if root_lock.is_file() {
+        locks.push(root_lock);
+    }
+    for dir in dirs {
+        if dir == "." {
+            continue;
+        }
+        let candidate = root.join(dir).join("Cargo.lock");
+        if candidate.is_file() {
+            locks.push(candidate);
+        }
+    }
+    locks.sort();
+    locks.dedup();
+    let _ = ignore;
+    let mut sites = Vec::new();
+    for lock_path in locks {
+        let Ok(text) = fs::read_to_string(&lock_path) else {
+            continue;
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        let Some(packages) = doc.get("package").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let mut versions_by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for pkg in packages {
+            if let (Some(name), Some(version)) = (
+                pkg.get("name").and_then(|v| v.as_str()),
+                pkg.get("version").and_then(|v| v.as_str()),
+            ) {
+                versions_by_name
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(version.to_string());
+            }
+        }
+        let rel = lock_path
+            .strip_prefix(root)
+            .unwrap_or(&lock_path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (name, versions) in versions_by_name {
+            if versions.len() >= 2 {
+                let list = versions.into_iter().collect::<Vec<_>>().join(", ");
+                sites.push(Site {
+                    path: rel.clone(),
+                    line: 1,
+                    kind: "duplicate_crate".to_string(),
+                    snippet: format!("{name}: {list}"),
+                });
+            }
+        }
+    }
+    Ok(sites)
 }
 
 #[cfg(test)]
@@ -1833,5 +2524,159 @@ fn prod_only(v: Option<u8>) -> u8 {
             super::measure_with_opts(root, "gate_bypass_hits", ".", &super::ScanOpts::default())
                 .expect("bypass");
         assert_eq!(bypass.value, Some(2.0), "{bypass:?}");
+    }
+
+    #[test]
+    fn expanded_secret_and_silent_skip_gate_bypass_rules() {
+        let gkey = format!("AIza{}", "B1c2D3e4F5g6H7i8J9k0L1m2N3o4P5q6R7s");
+        let stripe = format!("{}_{}", "sk_live", "a1B2c3D4e5F6g7H8i9J0k1L2");
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "hbGciOiJIUzI1NiJ9",
+            "zdWIiOiIxMjM0NTY3ODkwIn0",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        let bearer = format!("Bearer {}", "AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+        let assign = format!("SECRET_KEY = \"{}\"", "Z9y8X7w6V5u4T3s2R1q0");
+        let placeholder = format!("SECRET_KEY = \"{}\"", "your_example_placeholder_value");
+        let text = format!("g={gkey}\ns={stripe}\nj={jwt}\nh={bearer}\n{assign}\n{placeholder}\n");
+        let hits = super::scan_secrets(&text);
+        let kinds: Vec<&str> = hits.iter().map(|(_, k, _)| k.as_str()).collect();
+        for expected in [
+            "google_api_key",
+            "stripe_live_key",
+            "jwt_token",
+            "bearer_token",
+            "secret_assignment",
+        ] {
+            assert!(kinds.contains(&expected), "missing {expected} in {kinds:?}");
+        }
+        assert_eq!(hits.len(), 5, "{hits:?}");
+        for (_, _, snip) in &hits {
+            assert!(snip.starts_with("<redacted:"), "{snip}");
+            assert!(!snip.contains(&gkey));
+            assert!(!snip.contains(&stripe));
+        }
+
+        let sh = "\
+# normal comment about missing tool
+if ! command -v tool >/dev/null; then
+  echo \"tool missing; skipped\" >&2
+  exit 0
+fi
+echo \"done\"
+exit 0
+";
+        let bypasses = super::scan_gate_bypasses(sh);
+        assert_eq!(bypasses.len(), 1, "{bypasses:?}");
+        assert_eq!(bypasses[0].1, "silent_skip_exit_zero");
+        assert_eq!(bypasses[0].0, 4);
+    }
+
+    #[test]
+    fn xss_hygiene_and_dead_code_allow_scans() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/ui")).expect("ui");
+        fs::create_dir_all(root.join("src/ui/__tests__")).expect("ui tests");
+        fs::write(
+            root.join("src/ui/view.tsx"),
+            "// el.innerHTML = 'comment';\nel.innerHTML = raw;\n<div dangerouslySetInnerHTML={x} />\ndocument.write(y);\n",
+        )
+        .expect("tsx");
+        fs::write(
+            root.join("src/ui/__tests__/view.test.tsx"),
+            "el.innerHTML = 'ok in test';\n",
+        )
+        .expect("tsx test");
+        let xss = super::measure_with_opts(root, "xss_sink_hits", ".", &super::ScanOpts::default())
+            .expect("xss");
+        assert_eq!(xss.value, Some(3.0), "{xss:?}");
+
+        let real_home = format!("/{}/{}/repo", "Users", "alice_private");
+        let placeholder_home = format!("/{}/{}/repo", "Users", "user");
+        let real_vol = format!("/{}/{}/disk", "Volumes", "PrivateSSD");
+        let trailer = format!("{}: Bot <bot@example.com>", "Co-Authored-By",);
+        let ai_trailer = format!("{}: {}", "Co-Authored-By", "Claude");
+        fs::write(
+            root.join("notes.txt"),
+            format!("{real_home}\n{placeholder_home}\n{real_vol}\n{trailer}\n{ai_trailer}\n"),
+        )
+        .expect("notes");
+        let hyg = super::measure_with_opts(root, "hygiene_hits", ".", &super::ScanOpts::default())
+            .expect("hygiene");
+        assert_eq!(hyg.value, Some(3.0), "{hyg:?}");
+        for site in &hyg.sites {
+            assert!(!site.snippet.contains("alice_private"));
+            assert!(!site.snippet.contains("PrivateSSD"));
+        }
+
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[allow(dead_code)]\nfn unused_fn() {}\n\
+             #[cfg_attr(target_os = \"linux\", allow(dead_code))]\nfn os_specific() {}\n\
+             #[cfg_attr(not(test), allow(dead_code))]\nfn prod_dead() {}\n\
+             #[cfg(test)]\nmod tests {\n  #[allow(dead_code)]\n  fn helper() {}\n}\n",
+        )
+        .expect("lib");
+        let dc = super::measure_with_opts(
+            root,
+            "dead_code_allow_hits",
+            ".",
+            &super::ScanOpts::default(),
+        )
+        .expect("dead_code");
+        assert_eq!(dc.value, Some(2.0), "{dc:?}");
+    }
+
+    #[test]
+    fn prod_test_deps_monoliths_and_lockfile_duplicates() {
+        let dir = tempfile::tempdir().expect("temp");
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::write(
+            root.join("Cargo.toml"),
+            "\
+[package]
+name = \"demo\"
+version = \"0.1.0\"
+
+[dependencies]
+proptest = \"1\"
+tokio = { version = \"1\", features = [\"rt\", \"test-util\"] }
+
+[dev-dependencies]
+insta = \"1\"
+",
+        )
+        .expect("cargo toml");
+        let ptd = super::measure(root, "prod_test_dep_hits", ".", &[]).expect("ptd");
+        assert_eq!(ptd.value, Some(2.0), "{ptd:?}");
+
+        let big = "let x = 1;\n".repeat(3005);
+        fs::write(root.join("src/huge.rs"), big).expect("huge");
+        let mono = super::measure(root, "monolith_files", ".", &[]).expect("mono");
+        assert_eq!(mono.value, Some(1.0), "{mono:?}");
+
+        fs::write(
+            root.join("Cargo.lock"),
+            "\
+[[package]]
+name = \"dup\"
+version = \"1.0.0\"
+
+[[package]]
+name = \"dup\"
+version = \"2.0.0\"
+
+[[package]]
+name = \"solo\"
+version = \"0.1.0\"
+",
+        )
+        .expect("lock");
+        let dups = super::measure(root, "lockfile_duplicate_crates", ".", &[]).expect("dups");
+        assert_eq!(dups.value, Some(1.0), "{dups:?}");
+        assert!(dups.sites[0].snippet.contains("dup"));
     }
 }

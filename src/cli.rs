@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+use crate::check::{self, CheckError, CheckOpts, CheckReport};
 use crate::complain::{self, Refusal};
 use crate::engine::{self, RunOpts};
 use crate::init;
@@ -16,7 +17,7 @@ use crate::util::Error;
 #[command(
     name = "qpass",
     version,
-    about = "QPASSS audit: quality, performance, anti-fragility, speed, size, and non-tradable security"
+    about = "QPASSS: local-first 6-axis Pareto gate for quality, performance, anti-fragility, speed, size, and non-tradable security"
 )]
 struct Cli {
     /// Print a versioned JSON object on stdout.
@@ -62,6 +63,45 @@ enum Command {
     Replay(ReplayArgs),
     /// Record one sentence in complaints.md and the findings log. Exit 2 when it is empty.
     Complain(ComplainArgs),
+    /// Fast diff-scoped pre-push scan of added lines. Exit 0 pass, 1 findings, 2 invalid usage.
+    Check(CheckArgs),
+}
+
+#[derive(Parser)]
+struct CheckArgs {
+    /// Base git ref to compare against (auto-detects origin/main, origin/master, HEAD~1, or HEAD).
+    #[arg(long)]
+    base: Option<String>,
+    /// Scan staged index changes instead of diffing against --base.
+    #[arg(long, conflicts_with = "committed_only")]
+    staged: bool,
+    /// Diff `<base>...HEAD` (committed changes only; ignores working tree edits).
+    #[arg(long)]
+    committed_only: bool,
+    /// Check commit trailers (and optional --expected-email) in `<base>..HEAD`.
+    #[arg(long)]
+    check_commits: bool,
+    /// Expected author and committer email when --check-commits is set (or `QPASS_EXPECTED_AUTHOR_EMAIL`).
+    #[arg(long)]
+    expected_email: Option<String>,
+    /// Skip production Rust panic scan.
+    #[arg(long)]
+    no_panics: bool,
+    /// Skip secret scan.
+    #[arg(long)]
+    no_secrets: bool,
+    /// Skip hygiene scan (local paths, volume paths, AI-credit trailers).
+    #[arg(long)]
+    no_hygiene: bool,
+    /// Skip web/UI XSS sink scan.
+    #[arg(long)]
+    no_xss: bool,
+    /// Skip Rust `unsafe` scan.
+    #[arg(long)]
+    no_unsafe: bool,
+    /// Skip CI/script gate-bypass scan.
+    #[arg(long)]
+    no_gate_bypass: bool,
 }
 
 #[derive(Parser)]
@@ -198,6 +238,14 @@ pub fn main_from(args: Vec<String>) -> ExitCode {
             &report,
             Some(report.exit),
         ),
+        Ok(Outcome::Check(report)) => emit(
+            cli.json,
+            cli.human,
+            command_name,
+            report.ok,
+            &report,
+            Some(if report.ok { 0 } else { 1 }),
+        ),
         Ok(Outcome::Refused(reason)) => {
             fail(cli.json, command_name, &Error::Msg(reason));
             ExitCode::from(2)
@@ -215,6 +263,7 @@ enum Outcome {
     /// A run that stopped before it closed (out of budget): its data, and exit 1.
     Unfinished(serde_json::Value),
     Gate(Box<engine::GateReport>),
+    Check(Box<CheckReport>),
     /// Input refused before anything was written: its reason, and exit 2.
     Refused(String),
 }
@@ -340,6 +389,33 @@ fn dispatch(cli: &Cli, root: &std::path::Path) -> Result<Outcome, Error> {
             )),
             Err(Refusal::Failed(err)) => Err(err),
         },
+        Command::Check(args) => {
+            let expected_email = args.expected_email.clone().or_else(|| {
+                std::env::var("QPASS_EXPECTED_AUTHOR_EMAIL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            match check::run_check(
+                root,
+                &CheckOpts {
+                    base: args.base.clone(),
+                    staged: args.staged,
+                    committed_only: args.committed_only,
+                    check_commits: args.check_commits,
+                    expected_email,
+                    skip_panics: args.no_panics,
+                    skip_secrets: args.no_secrets,
+                    skip_hygiene: args.no_hygiene,
+                    skip_xss: args.no_xss,
+                    skip_unsafe: args.no_unsafe,
+                    skip_gate_bypass: args.no_gate_bypass,
+                },
+            ) {
+                Ok(report) => Ok(Outcome::Check(Box::new(report))),
+                Err(CheckError::Refused(reason)) => Ok(Outcome::Refused(reason)),
+                Err(CheckError::Failed(err)) => Err(err),
+            }
+        }
     }
 }
 
@@ -357,6 +433,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Disprove(_) => "disprove",
         Command::Replay(_) => "replay",
         Command::Complain(_) => "complain",
+        Command::Check(_) => "check",
     }
 }
 
@@ -525,6 +602,48 @@ fn format_human(command: &str, value: &serde_json::Value) -> String {
                 value["noop"].as_bool().unwrap_or(false),
                 value["budget_exceeded"].as_bool().unwrap_or(false),
             ));
+        }
+        "check" => {
+            let verdict = if value["ok"].as_bool().unwrap_or(false) {
+                "PASS"
+            } else {
+                "FAIL"
+            };
+            out.push_str(&format!(
+                "qpass check: {verdict} | mode={} base={} files={} commits={} findings={} ({} ms)\n",
+                value["mode"].as_str().unwrap_or("-"),
+                value["base"].as_str().unwrap_or("-"),
+                value["files_checked"].as_u64().unwrap_or(0),
+                value["commits_checked"].as_u64().unwrap_or(0),
+                value["findings_total"].as_u64().unwrap_or(0),
+                value["elapsed_ms"].as_u64().unwrap_or(0),
+            ));
+            let c = &value["counts"];
+            out.push_str(&format!(
+                "  secrets={} hygiene={} panics={} unsafe={} xss={} gate_bypass={} commits={}\n",
+                c["secrets"].as_u64().unwrap_or(0),
+                c["hygiene"].as_u64().unwrap_or(0),
+                c["panics"].as_u64().unwrap_or(0),
+                c["unsafe_code"].as_u64().unwrap_or(0),
+                c["xss_sinks"].as_u64().unwrap_or(0),
+                c["gate_bypasses"].as_u64().unwrap_or(0),
+                c["commits"].as_u64().unwrap_or(0),
+            ));
+            if let Some(items) = value["findings"].as_array() {
+                for item in items.iter().take(25) {
+                    out.push_str(&format!(
+                        "  [{}] {}:{} ({}) {}\n",
+                        item["category"].as_str().unwrap_or("-"),
+                        item["path"].as_str().unwrap_or("-"),
+                        item["line"].as_u64().unwrap_or(0),
+                        item["kind"].as_str().unwrap_or("-"),
+                        item["snippet"].as_str().unwrap_or(""),
+                    ));
+                }
+                if items.len() > 25 {
+                    out.push_str(&format!("  ... and {} more\n", items.len() - 25));
+                }
+            }
         }
         _ => {
             if let Ok(text) = serde_json::to_string_pretty(value) {
