@@ -1,7 +1,7 @@
 ---
 name: qpass-audit
 description: "Run a two-part 6-axis QPASSS continuous improvement and security audit on any repository (with or without CI): (1) fast pre-push diff scanning via qpass check; (2) systematic per-domain Pareto discovery hunting bloat, implicit state machines, duplicated logic, dead code, redundant serialization/locks, slow paths, and security boundary gaps; and (3) quantitative before/after gating via qpass init, qpass run, and qpass gate with a security hard floor (band = 0), Layer A/B finding graduation, and cross-family claudversarial verification."
-license: LicenseRef-MITNC-1.1
+license: MIT
 ---
 
 # QPASSS Audit (`cargo-qpass` v0.3.0+)

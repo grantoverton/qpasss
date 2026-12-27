@@ -1,6 +1,6 @@
 # QPASSS
 
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **QPASSS** (`v0.3.0`) helps you continuously improve **Quality**, **Performance**, **Anti-fragility**, **Speed**, **Size**, and **Security** on any codebase — locally, offline, with or without CI.
 
@@ -124,4 +124,4 @@ Command plugins also support `exit_ok`, `exit_fail`, `wall`, `rss`, `regex`, `js
 
 ## License
 
-Licensed under **[MITNC-1.1](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)** (`MIT + No Capture License`, `LicenseRef-MITNC-1.1`) — see [`LICENSE`](./LICENSE). Free for individuals, startups, teams, and commercial use; reserves all rights (including text and data mining) against AI labs that train on public work while restricting public research or VIP-gating frontier capabilities. Not OSI-certified open source.
+MIT License. Copyright (c) 2026 Grant. See [`LICENSE`](./LICENSE).
